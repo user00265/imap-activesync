@@ -1,0 +1,308 @@
+package eas
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"imap-activesync/internal/eas/wbxml"
+	"imap-activesync/internal/imap"
+	"imap-activesync/internal/store"
+)
+
+// Ping status values ([MS-ASCMD] 2.2.3.177.11).
+const (
+	pingStatusExpired        = 1 // heartbeat expired, no changes
+	pingStatusChanges        = 2 // changes occurred in one or more folders
+	pingStatusMissingParams  = 3 // missing required parameters
+	pingStatusProtocol       = 4 // malformed request
+	pingStatusHeartbeatRange = 5 // heartbeat out of range
+	pingStatusTooManyFolders = 6 // too many folders to monitor
+	pingStatusHierarchy      = 7 // folder hierarchy out of date
+	pingStatusServer         = 8 // server error
+)
+
+// Ping folder-resolution outcomes that aren't a clean success: a stale hierarchy
+// (client must FolderSync, Status 7) vs a backend/store fault (Status 8).
+var (
+	errPingHierarchy = errors.New("ping: folder hierarchy stale")
+	errPingServer    = errors.New("ping: server error")
+)
+
+// handlePing implements the Ping long-poll ([MS-ASCMD] 2.2.1.13). It holds the
+// request open for up to the (bounded) heartbeat, watching the requested
+// folders via the account's IMAP monitor, and returns as soon as a change is
+// seen (Status 2) or the heartbeat expires (Status 1). The wait is bounded by
+// the heartbeat timer and the client-disconnect context, never by an HTTP
+// server write timeout (which MUST stay unset for this to work).
+func (s *Server) handlePing(ctx context.Context, req *Request) (*wbxml.Element, error) {
+	root := req.Root
+	if root != nil && root.Tag != wbxml.TagPingPing {
+		return pingStatus(pingStatusProtocol), nil
+	}
+
+	var foldersEl *wbxml.Element
+	if root != nil {
+		foldersEl = root.Child(wbxml.TagPingFolders)
+	}
+
+	var collIDs []string
+	var heartbeat time.Duration
+
+	if foldersEl == nil {
+		// Bodyless (or folderless) Ping: reuse this device's previous parameters
+		// ([MS-ASCMD] 2.2.1.13). Without a remembered full Ping we cannot, so ask
+		// the client to resend them (Status 3) rather than reject as malformed.
+		cached, ok := s.cachedPingParams(req.Account.Ref)
+		if !ok {
+			return pingStatus(pingStatusMissingParams), nil
+		}
+		collIDs = cached.collIDs
+		heartbeat = cached.heartbeat
+		// A bodyless Ping may still carry a fresh HeartbeatInterval; honor it.
+		if root != nil && root.ChildText(wbxml.TagPingHeartbeatInterval) != "" {
+			hb, errResp := s.pingHeartbeat(root)
+			if errResp != nil {
+				return errResp, nil
+			}
+			heartbeat = hb
+		}
+	} else {
+		folderEls := foldersEl.ChildrenWith(wbxml.TagPingFolder)
+		if len(folderEls) == 0 {
+			return pingStatus(pingStatusMissingParams), nil
+		}
+		if len(folderEls) > s.cfg.Ping.MaxFolders {
+			return pingTooManyFolders(s.cfg.Ping.MaxFolders), nil
+		}
+		collIDs = make([]string, 0, len(folderEls))
+		for _, f := range folderEls {
+			id := f.ChildText(wbxml.TagPingId)
+			if id == "" {
+				return pingStatus(pingStatusMissingParams), nil
+			}
+			collIDs = append(collIDs, id)
+		}
+		hb, errResp := s.pingHeartbeat(root)
+		if errResp != nil {
+			return errResp, nil
+		}
+		heartbeat = hb
+		// Remember the full parameters so the next bodyless Ping can reuse them.
+		s.storePingParams(req.Account.Ref, collIDs, heartbeat)
+	}
+
+	mailboxes, collByMailbox, err := s.resolvePingFolders(req.Account.Ref, collIDs)
+	if err != nil {
+		if errors.Is(err, errPingServer) {
+			req.Log.Error("ping: reading folder hierarchy failed", "err", err)
+			return pingStatus(pingStatusServer), nil
+		}
+		return pingStatus(pingStatusHierarchy), nil
+	}
+
+	notes := req.Account.Subscribe(mailboxes)
+	req.Log.Debug("ping: waiting", "folders", len(mailboxes), "heartbeat", heartbeat.String())
+	changedMailboxes := pingWait(ctx, notes, mailboxes, heartbeat)
+	if len(changedMailboxes) == 0 {
+		if ctx.Err() != nil {
+			req.Log.Debug("ping: client disconnected")
+		} else {
+			req.Log.Debug("ping: heartbeat expired, no changes")
+		}
+		return pingStatus(pingStatusExpired), nil
+	}
+	req.Log.Debug("ping: changes detected", "mailboxes", changedMailboxes)
+
+	changedColls := make([]string, 0, len(changedMailboxes))
+	seen := make(map[string]struct{}, len(changedMailboxes))
+	for _, mb := range changedMailboxes {
+		cid, ok := collByMailbox[mb]
+		if !ok {
+			continue
+		}
+		if _, dup := seen[cid]; dup {
+			continue
+		}
+		seen[cid] = struct{}{}
+		changedColls = append(changedColls, cid)
+	}
+	return pingChanges(changedColls), nil
+}
+
+// pingHeartbeat resolves the requested heartbeat against the configured bounds.
+// It returns the duration to use, or a Status 5 response if out of range.
+func (s *Server) pingHeartbeat(root *wbxml.Element) (time.Duration, *wbxml.Element) {
+	raw := root.ChildText(wbxml.TagPingHeartbeatInterval)
+	if raw == "" {
+		return s.cfg.Ping.DefaultHeartbeat.Std(), nil
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil || secs <= 0 {
+		return 0, pingStatus(pingStatusProtocol)
+	}
+	d := time.Duration(secs) * time.Second
+	if minHB := s.cfg.Ping.MinHeartbeat.Std(); d < minHB {
+		return 0, pingHeartbeatError(minHB)
+	}
+	if maxHB := s.cfg.Ping.MaxHeartbeat.Std(); d > maxHB {
+		return 0, pingHeartbeatError(maxHB)
+	}
+	return d, nil
+}
+
+// resolvePingFolders maps the requested collection IDs to backend mailboxes and
+// builds the reverse map. It fails if any collection is unknown (the client
+// must FolderSync first).
+func (s *Server) resolvePingFolders(ref store.AccountRef, collIDs []string) (mailboxes []string, collByMailbox map[string]string, err error) {
+	fh, has, ferr := s.store.GetFolderHierarchy(ref)
+	if ferr != nil {
+		// A store read failure is a server fault (Status 8), distinct from a
+		// client that simply hasn't FolderSync'd yet (Status 7).
+		return nil, nil, fmt.Errorf("%w: %w", errPingServer, ferr)
+	}
+	if !has {
+		return nil, nil, errPingHierarchy
+	}
+	mailboxByColl := make(map[string]string, len(fh.Folders))
+	for _, f := range fh.Folders {
+		mailboxByColl[f.ServerID] = f.Mailbox
+	}
+	collByMailbox = make(map[string]string, len(collIDs))
+	for _, cid := range collIDs {
+		mb, found := mailboxByColl[cid]
+		if !found {
+			return nil, nil, errPingHierarchy
+		}
+		mailboxes = append(mailboxes, mb)
+		collByMailbox[mb] = cid
+	}
+	return mailboxes, collByMailbox, nil
+}
+
+// pingWait blocks until a watched mailbox changes, the heartbeat expires, or the
+// client disconnects. It first drains any pending notifications (changes the
+// client hasn't synced yet), then waits for new ones.
+func pingWait(ctx context.Context, notes <-chan imap.Notification, mailboxes []string, heartbeat time.Duration) []string {
+	want := make(map[string]struct{}, len(mailboxes))
+	for _, m := range mailboxes {
+		want[m] = struct{}{}
+	}
+	changed := make(map[string]struct{})
+	collect := func(n imap.Notification) {
+		if _, ok := want[n.Mailbox]; ok {
+			changed[n.Mailbox] = struct{}{}
+		}
+	}
+
+	// Drain pending notifications first. A closed channel (the account's monitor
+	// was torn down — last-detach or a password rebuild) ends the wait cleanly.
+	for draining := true; draining; {
+		select {
+		case n, ok := <-notes:
+			if !ok {
+				return nil
+			}
+			collect(n)
+		default:
+			draining = false
+		}
+	}
+	if len(changed) > 0 {
+		return keysOf(changed)
+	}
+
+	timer := time.NewTimer(heartbeat)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+			return nil
+		case n, ok := <-notes:
+			if !ok {
+				return nil // monitor torn down; treat as heartbeat-expired
+			}
+			collect(n)
+			if len(changed) == 0 {
+				continue
+			}
+			// Briefly coalesce other simultaneous changes before responding.
+			for grabbing := true; grabbing; {
+				select {
+				case n2, ok := <-notes:
+					if !ok {
+						grabbing = false
+						break
+					}
+					collect(n2)
+				default:
+					grabbing = false
+				}
+			}
+			return keysOf(changed)
+		}
+	}
+}
+
+// storePingParams remembers a device's full Ping parameters for later reuse by a
+// bodyless Ping. The collection slice is copied so the caller may reuse it.
+func (s *Server) storePingParams(ref store.AccountRef, collIDs []string, heartbeat time.Duration) {
+	cp := make([]string, len(collIDs))
+	copy(cp, collIDs)
+	s.pingMu.Lock()
+	s.pingParams[pingParamsKey(ref)] = pingParamsEntry{collIDs: cp, heartbeat: heartbeat}
+	s.pingMu.Unlock()
+}
+
+// cachedPingParams returns a device's last remembered Ping parameters, if any.
+func (s *Server) cachedPingParams(ref store.AccountRef) (pingParamsEntry, bool) {
+	s.pingMu.Lock()
+	defer s.pingMu.Unlock()
+	e, ok := s.pingParams[pingParamsKey(ref)]
+	return e, ok
+}
+
+func pingParamsKey(ref store.AccountRef) string {
+	return ref.DeviceID + "\x00" + ref.Account
+}
+
+func keysOf(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+func pingStatus(code int) *wbxml.Element {
+	return wbxml.Node(wbxml.TagPingPing, wbxml.Text(wbxml.TagPingStatus, strconv.Itoa(code)))
+}
+
+func pingChanges(collIDs []string) *wbxml.Element {
+	folders := wbxml.Node(wbxml.TagPingFolders)
+	for _, c := range collIDs {
+		folders.Append(wbxml.Text(wbxml.TagPingFolder, c))
+	}
+	return wbxml.Node(wbxml.TagPingPing,
+		wbxml.Text(wbxml.TagPingStatus, strconv.Itoa(pingStatusChanges)),
+		folders,
+	)
+}
+
+func pingHeartbeatError(bound time.Duration) *wbxml.Element {
+	return wbxml.Node(wbxml.TagPingPing,
+		wbxml.Text(wbxml.TagPingStatus, strconv.Itoa(pingStatusHeartbeatRange)),
+		wbxml.Text(wbxml.TagPingHeartbeatInterval, strconv.Itoa(int(bound.Seconds()))),
+	)
+}
+
+func pingTooManyFolders(maxFolders int) *wbxml.Element {
+	return wbxml.Node(wbxml.TagPingPing,
+		wbxml.Text(wbxml.TagPingStatus, strconv.Itoa(pingStatusTooManyFolders)),
+		wbxml.Text(wbxml.TagPingMaxFolders, strconv.Itoa(maxFolders)),
+	)
+}

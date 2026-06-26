@@ -1,0 +1,23 @@
+# Build output
+/dist/
+/imap-activesync
+
+# Local config (secrets, per-host)
+/*.local.yaml
+/*.local.yml
+
+# bbolt data
+*.db
+*.bolt
+
+# Editor / OS cruft
+*.swp
+.DS_Store
+
+# Reference material: override the `/docs/` rule in the global ~/.gitignore so the
+# RFC texts and Exchange ActiveSync specs are committed with the repo.
+!/docs/
+
+# Override the global ~/.gitignore so this repo's .gitattributes (Git LFS + EOL
+# rules) is committed — without it, LFS tracking won't travel to clones/GitHub.
+!/.gitattributes

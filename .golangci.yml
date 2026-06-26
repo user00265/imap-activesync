@@ -1,0 +1,59 @@
+# golangci-lint v2 configuration.
+# Goal: enable as many *relevant* linters as practical without drowning in
+# stylistic noise. Correctness + security weighted heavily.
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  # Start from the standard set (errcheck, govet, ineffassign, staticcheck,
+  # unused) and add a broad, curated layer.
+  default: standard
+  enable:
+    - asasalint
+    - asciicheck
+    - bidichk
+    - bodyclose
+    - copyloopvar
+    - durationcheck
+    - errorlint
+    - fatcontext
+    - gocheckcompilerdirectives
+    - gocritic
+    - gosec
+    - intrange
+    - makezero
+    - misspell
+    - nilerr
+    - noctx
+    - perfsprint
+    - prealloc
+    - predeclared
+    - reassign
+    - revive
+    - sloglint
+    - unconvert
+    - unparam
+    - wastedassign
+    - whitespace
+  settings:
+    revive:
+      rules:
+        - name: exported
+          disabled: false
+    sloglint:
+      # Encourage key-value attribute pairs over loose args.
+      kv-only: false
+      no-mixed-args: true
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    gofmt:
+      simplify: true
+    goimports:
+      local-prefixes:
+        - imap-activesync

@@ -1,0 +1,63 @@
+name: CI
+
+# Runs on every PR (and pushes to master) so the same gate that guards local
+# work — `just check` + `just test` — guards merges too. Make the "check & test"
+# job a required status check in branch protection to block merge until green.
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: check & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: extractions/setup-just@v3
+        with:
+          just-version: 1.52.0
+
+      - name: Install golangci-lint
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/v2.12.2/install.sh \
+            | sh -s -- -b "$(go env GOPATH)/bin" v2.12.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # gofmt -s, go generate, golangci-lint. (`just check` is the sole verify gate.)
+      - name: just check
+        run: just check
+
+      # go test, then go test -race (-race needs cgo + a C compiler; ubuntu has gcc).
+      - name: just test
+        run: just test
+
+  goreleaser-config:
+    name: validate goreleaser config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: v2.16.0
+          install-only: true
+
+      - run: goreleaser check

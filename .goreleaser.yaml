@@ -1,0 +1,111 @@
+# goreleaser v2 configuration.
+#
+# Local snapshot builds run via `just build` (goreleaser release --clean
+# --snapshot --skip=docker) — binaries only, no Docker required.
+#
+# Real releases run in CI on vX.Y.Z tags (.github/workflows/release.yml):
+# goreleaser builds the per-arch binaries, assembles linux/amd64 + linux/arm64
+# images from ./Dockerfile.goreleaser, and pushes a multi-arch manifest to the
+# GitHub Container Registry (ghcr.io). Both require a git repository.
+version: 2
+
+project_name: imap-activesync
+
+before:
+  hooks:
+    - go generate ./...
+    - just check
+    - just test
+
+builds:
+  - id: imap-activesync
+    main: ./cmd/imap-activesync
+    binary: imap-activesync
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -buildid={{ .Version }}
+      - -X imap-activesync/internal/version.Version={{ .Version }}
+      - -X imap-activesync/internal/version.Revision={{ .ShortCommit }}
+      - -X imap-activesync/internal/version.BuildTime={{ .Date }}
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: imap-activesync
+    formats:
+      - tar.gz
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot-{{ .ShortCommit }}"
+
+# One single-platform image per arch, built with buildx from the prebuilt
+# binary. The Dockerfile has no arch-native RUN step (the /data prep stage is
+# pinned to $BUILDPLATFORM), so cross-arch builds need no QEMU. The interim
+# per-arch tags below are stitched into multi-arch manifests by docker_manifests.
+dockers:
+  - id: linux-amd64
+    ids: [imap-activesync]
+    goos: linux
+    goarch: amd64
+    dockerfile: Dockerfile.goreleaser
+    use: buildx
+    image_templates:
+      - "ghcr.io/user00265/imap-activesync:{{ .Version }}-amd64"
+    build_flag_templates:
+      - "--platform=linux/amd64"
+      - "--label=org.opencontainers.image.title={{ .ProjectName }}"
+      - "--label=org.opencontainers.image.version={{ .Version }}"
+      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
+      - "--label=org.opencontainers.image.created={{ .Date }}"
+      - "--label=org.opencontainers.image.source=https://github.com/user00265/imap-activesync"
+      - "--label=org.opencontainers.image.licenses=MIT"
+
+  - id: linux-arm64
+    ids: [imap-activesync]
+    goos: linux
+    goarch: arm64
+    dockerfile: Dockerfile.goreleaser
+    use: buildx
+    image_templates:
+      - "ghcr.io/user00265/imap-activesync:{{ .Version }}-arm64"
+    build_flag_templates:
+      - "--platform=linux/arm64"
+      - "--label=org.opencontainers.image.title={{ .ProjectName }}"
+      - "--label=org.opencontainers.image.version={{ .Version }}"
+      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
+      - "--label=org.opencontainers.image.created={{ .Date }}"
+      - "--label=org.opencontainers.image.source=https://github.com/user00265/imap-activesync"
+      - "--label=org.opencontainers.image.licenses=MIT"
+
+# Multi-arch manifests fan the per-arch images above into single pullable tags:
+# the exact version, the floating major / major.minor, and latest.
+docker_manifests:
+  - name_template: "ghcr.io/user00265/imap-activesync:{{ .Version }}"
+    image_templates:
+      - "ghcr.io/user00265/imap-activesync:{{ .Version }}-amd64"
+      - "ghcr.io/user00265/imap-activesync:{{ .Version }}-arm64"
+  - name_template: "ghcr.io/user00265/imap-activesync:{{ .Major }}.{{ .Minor }}"
+    image_templates:
+      - "ghcr.io/user00265/imap-activesync:{{ .Version }}-amd64"
+      - "ghcr.io/user00265/imap-activesync:{{ .Version }}-arm64"
+  - name_template: "ghcr.io/user00265/imap-activesync:{{ .Major }}"
+    image_templates:
+      - "ghcr.io/user00265/imap-activesync:{{ .Version }}-amd64"
+      - "ghcr.io/user00265/imap-activesync:{{ .Version }}-arm64"
+  - name_template: "ghcr.io/user00265/imap-activesync:latest"
+    image_templates:
+      - "ghcr.io/user00265/imap-activesync:{{ .Version }}-amd64"
+      - "ghcr.io/user00265/imap-activesync:{{ .Version }}-arm64"

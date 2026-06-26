@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+#
+# Minimal runtime image assembled by goreleaser (see .goreleaser.yaml `dockers`).
+# Unlike ./Dockerfile, this does NOT compile anything — goreleaser hands it a
+# prebuilt, per-arch binary in the build context. The base is Chainguard's
+# distroless "static" image: nonroot (uid 65532), no shell, no libc.
+
+ARG RUNTIME_IMAGE=cgr.dev/chainguard/static:latest
+
+# Seed an empty /data owned by the runtime user so a fresh named volume mounted
+# there inherits nonroot ownership (Docker seeds an empty volume from the image
+# path, ownership included). The static base has no shell to mkdir at runtime,
+# and store.Open -> bbolt.Open won't create the parent dir. Pinned to the BUILD
+# platform so this stage runs natively and never needs QEMU, even when the
+# target image is arm64 (the final stage below has no RUN to emulate).
+FROM --platform=$BUILDPLATFORM busybox:1.37.0 AS prep
+RUN mkdir -p /data
+
+# --- runtime ---------------------------------------------------------------
+FROM ${RUNTIME_IMAGE}
+
+# Chainguard "static" runs as nonroot uid 65532.
+ARG UID=65532
+COPY imap-activesync /app/imap-activesync
+COPY --from=prep --chown=${UID}:${UID} /data /data
+
+# Configuration is supplied entirely via env (IMAP_ACTIVESYNC_*); no file needed.
+# Bind on all interfaces (the container is fronted by a reverse proxy / compose
+# network) and keep the bbolt DB on the /data volume.
+ENV IMAP_ACTIVESYNC_LISTEN=0.0.0.0:9000 \
+    IMAP_ACTIVESYNC_DATA_DIR=/data/eas.db
+
+VOLUME /data
+EXPOSE 9000
+
+ENTRYPOINT ["/app/imap-activesync"]

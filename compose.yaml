@@ -1,0 +1,41 @@
+services:
+  imap-activesync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Point these at your Docker Hardened Images (run `docker login` first).
+        # They default to the public distroless equivalents so it builds as-is.
+        GO_IMAGE: ${GO_IMAGE:-golang:1.26}
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-gcr.io/distroless/static-debian12:nonroot}
+    image: imap-activesync:latest
+    container_name: imap-activesync
+    restart: unless-stopped
+    ports:
+      # Host:container. The daemon sits behind a reverse proxy in production.
+      - "9000:9000"
+    environment:
+      # --- daemon ---------------------------------------------------------
+      IMAP_ACTIVESYNC_LISTEN: "0.0.0.0:9000"
+      IMAP_ACTIVESYNC_DATA_DIR: "/data/eas.db"
+      IMAP_ACTIVESYNC_LOG_LEVEL: "info"   # trace|debug|info|notice|warn|error|crit|alarm
+      IMAP_ACTIVESYNC_LOG_FORMAT: "json"  # text|json
+      # --- the backend (one IMAP/SMTP/DAV server for every user) -----------
+      IMAP_ACTIVESYNC_IMAP_ADDRESS: "imap.example.com:993"
+      IMAP_ACTIVESYNC_IMAP_STARTTLS: "false"  # false = implicit TLS (993); true = STARTTLS (143)
+      IMAP_ACTIVESYNC_SMTP_ADDRESS: "smtp.example.com:465"
+      IMAP_ACTIVESYNC_SMTP_STARTTLS: "false"  # false = implicit TLS (465); true = STARTTLS (587)
+      # true only for internal self-signed backends:
+      IMAP_ACTIVESYNC_INSECURE_SKIP_VERIFY: "false"
+      # --- optional data classes (enable + give the matching DAV endpoint) --
+      # IMAP_ACTIVESYNC_MODULE_NOTES: "true"
+      # IMAP_ACTIVESYNC_MODULE_CONTACTS: "true"
+      # IMAP_ACTIVESYNC_CARDDAV_URL: "https://dav.example.com/"
+      # IMAP_ACTIVESYNC_MODULE_CALENDAR: "true"
+      # IMAP_ACTIVESYNC_MODULE_REMINDERS: "true"
+      # IMAP_ACTIVESYNC_CALDAV_URL: "https://dav.example.com/"
+    volumes:
+      - imap-activesync-data:/data
+
+volumes:
+  imap-activesync-data:

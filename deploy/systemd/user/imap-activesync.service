@@ -1,0 +1,48 @@
+# Per-user imap-activesync unit (systemd --user).
+#
+# Install:
+#   install -Dm755 imap-activesync  ~/.local/bin/imap-activesync
+#   mkdir -p ~/.config/imap-activesync && $EDITOR ~/.config/imap-activesync/config.yaml
+#   install -Dm644 deploy/systemd/user/imap-activesync.service \
+#                  ~/.config/systemd/user/imap-activesync.service
+#   systemctl --user daemon-reload && systemctl --user enable --now imap-activesync
+#
+# To keep it running while you are logged out:  loginctl enable-linger "$USER"
+#
+# Config is read from ~/.config/imap-activesync/config.yaml (passed explicitly
+# below). The bbolt DB lives under StateDirectory = ~/.local/state/imap-activesync;
+# the Environment= line points data_dir there. The config file still wins over the
+# environment, so if you set data_dir: in the YAML, keep it under that state dir.
+
+[Unit]
+Description=imap-activesync — Exchange ActiveSync to IMAP/SMTP/DAV bridge (user)
+Documentation=https://github.com/samresto/imap-activesync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.bin/imap-activesync -config %h/.config/imap-activesync/config.yaml
+Restart=on-failure
+RestartSec=5s
+
+StateDirectory=%h/.config/imap-activesync
+StateDirectoryMode=0700
+WorkingDirectory=%S/imap-activesync
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=default.target

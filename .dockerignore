@@ -1,0 +1,28 @@
+# Keep the build context minimal: only what `go build ./cmd/imap-activesync`
+# needs (go.mod/go.sum, cmd/, internal/, third_party/).
+
+.git
+.gitignore
+.golangci.yml
+.goreleaser.yaml
+
+# Build / release output
+dist/
+/imap-activesync
+
+# Local state and config (never bake into the image; config is via env)
+*.db
+*.bolt
+*.local.yaml
+*.local.yml
+.env
+
+# Packaging & docs not needed to compile
+deploy/
+docs/
+AGENTS.md
+README.md
+
+# Editor / OS cruft
+*.swp
+.DS_Store

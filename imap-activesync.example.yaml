@@ -1,0 +1,81 @@
+# imap-activesync configuration (YAML).
+# Copy to /etc/imap-activesync.yaml (the default path) or pass -config <path>.
+# The file may be absent — config layers in increasing precedence:
+#   defaults < process env (IMAP_ACTIVESYNC_*) < .env file < this config file.
+# Scalar top-level settings (listen, data_dir, log_level, log_format,
+# server_version), the module toggles (module_notes, module_contacts,
+# module_calendar, module_reminders), and the backend itself are all env-
+# overridable, so a container needs no file. The backend env vars are:
+#   IMAP_ACTIVESYNC_IMAP_ADDRESS, IMAP_ACTIVESYNC_IMAP_STARTTLS,
+#   IMAP_ACTIVESYNC_SMTP_ADDRESS, IMAP_ACTIVESYNC_SMTP_STARTTLS,
+#   IMAP_ACTIVESYNC_CARDDAV_URL, IMAP_ACTIVESYNC_CALDAV_URL,
+#   IMAP_ACTIVESYNC_INSECURE_SKIP_VERIFY, IMAP_ACTIVESYNC_IMAP_ALLOW_MISSING_EXTENSIONS.
+# Passwords are NEVER configured here — devices present them at runtime and live
+# only in the in-memory vault.
+
+# HTTP listener. The daemon runs behind a reverse proxy, so plain HTTP here.
+listen: "127.0.0.1:9000"
+
+# bbolt database path (sync state + device/account registrations).
+data_dir: "/var/lib/imap-activesync/state.db"
+
+# Logging.
+log_level: "info"     # trace|debug|info|notice|warn|error|crit|alarm
+log_format: "text"    # text|json
+
+# Reported in the MS-Server-ActiveSync response header.
+server_version: "16.1"
+
+# Optional data classes. Mail is always on. A module that is ON must have its
+# backend configured (below); a module that is OFF is simply not advertised to
+# devices. Turning a module on without its backend config is a startup error.
+modules:
+  notes: true       # IMAP-backed (a "Notes" folder)
+  contacts: false   # CardDAV-backed — requires carddav_url on the domain(s)
+  calendar: false   # CalDAV-backed VEVENT — requires caldav_url on the domain(s)
+  reminders: false  # CalDAV-backed VTODO (task lists) — requires caldav_url
+
+# The backend: ONE IMAP/SMTP/DAV server for every user (like Z-Push — there is no
+# per-tenant or per-domain routing). A device authenticates with whatever username
+# its owner typed ("jdoe", "jdoe@example.com", or "EXAMPLE\jdoe"); that string is
+# sent to the backend verbatim as the login — the daemon never parses or rewrites
+# it. Every field here is also settable via env (IMAP_ACTIVESYNC_IMAP_ADDRESS,
+# _SMTP_ADDRESS, …), so a container needs no file at all.
+backend:
+  imap_address: "imap.example.com:993"   # "host:port"
+  imap_starttls: false                    # false = implicit TLS (993); true = STARTTLS (e.g. :143)
+  smtp_address: "smtp.example.com:465"    # submission endpoint (outbound; optional)
+  smtp_starttls: false                    # false = implicit TLS (465); true = STARTTLS (587)
+  # DAV endpoints (only when the matching module is on):
+  # carddav_url: "https://dav.example.com/"   # Contacts (CardDAV)
+  # caldav_url:  "https://dav.example.com/"   # Calendar + Reminders (CalDAV)
+  insecure_skip_verify: false             # true only for internal self-signed backends
+  imap_allow_missing_extensions: false    # false = require CONDSTORE+QRESYNC (RFC 7162); true = allow legacy diff sync
+
+# Stale device/account reaping.
+gc:
+  stale_after: "720h"   # reap accounts not seen in 30 days
+  interval: "6h"
+
+# Ping long-poll heartbeat bounds (the client's requested interval is clamped to
+# this range; out-of-range requests get Status 5 with the nearest bound).
+# Keep max_heartbeat safely under any reverse-proxy read timeout.
+ping:
+  min_heartbeat: "60s"
+  max_heartbeat: "59m"
+  default_heartbeat: "10m"
+  max_folders: 200
+
+# Front HTTP server timeouts. (WriteTimeout is intentionally NOT exposed — it
+# must stay unset so the Ping long-poll can hold a response open for minutes.)
+http:
+  idle_timeout: "3m"          # reap idle keep-alive connections between requests
+  read_header_timeout: "30s"  # guard slow header senders
+
+# Provisioning ([MS-ASPROV] policy-key lifecycle). This is an IMAP bridge that
+# cannot enforce device restrictions, so it issues a permissive policy and, by
+# default, does NOT gate commands on the policy key. Set enforce: true to require
+# a valid policy key on every non-Provision command (devices that haven't
+# provisioned get Status 142/144 and must complete the handshake first).
+provisioning:
+  enforce: false
