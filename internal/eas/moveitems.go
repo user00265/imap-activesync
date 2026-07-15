@@ -3,6 +3,7 @@ package eas
 import (
 	"context"
 	"strconv"
+	"sync"
 
 	goimap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -22,23 +23,43 @@ const (
 
 // handleMoveItems moves messages between folders ([MS-ASCMD] 2.2.1.12) via IMAP
 // MOVE, returning the new server IDs.
+//
+// Each Move element is independent — different UIDs, no ordering constraint — so
+// they are fanned out concurrently. Concurrent pool.Do() calls queue multiple jobs
+// simultaneously, which causes maybeScale() to spawn additional data connections up
+// to the pool maximum instead of serialising everything through one warm connection.
 func (s *Server) handleMoveItems(ctx context.Context, req *Request) (*wbxml.Element, error) {
 	root := req.Root
 	if root == nil || root.Tag != wbxml.TagMoveMoveItems {
 		return wbxml.Node(wbxml.TagMoveMoveItems), nil
 	}
-	resp := wbxml.Node(wbxml.TagMoveMoveItems)
-	for _, mv := range root.ChildrenWith(wbxml.TagMoveMove) {
+	mvs := root.ChildrenWith(wbxml.TagMoveMove)
+	if len(mvs) == 0 {
+		return wbxml.Node(wbxml.TagMoveMoveItems), nil
+	}
+	results := make([]*wbxml.Element, len(mvs))
+	var wg sync.WaitGroup
+	for i, mv := range mvs {
 		src := mv.ChildText(wbxml.TagMoveSrcMsgId)
 		srcFld := mv.ChildText(wbxml.TagMoveSrcFldId)
 		// [MS-ASCMD] 2.2.3.177.10 Status 5: more than one DstFldId in a Move.
 		if dsts := mv.ChildrenWith(wbxml.TagMoveDstFldId); len(dsts) > 1 {
 			req.Log.Debug("moveitems: multiple DstFldId in one Move", "src", src, "count", len(dsts))
-			resp.Append(moveResult(src, "", moveStatusMultiDest))
+			results[i] = moveResult(src, "", moveStatusMultiDest)
 			continue
 		}
 		dstFld := mv.ChildText(wbxml.TagMoveDstFldId)
-		resp.Append(s.moveOne(ctx, req, src, srcFld, dstFld))
+		i, src, srcFld, dstFld := i, src, srcFld, dstFld
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = s.moveOne(ctx, req, src, srcFld, dstFld)
+		}()
+	}
+	wg.Wait()
+	resp := wbxml.Node(wbxml.TagMoveMoveItems)
+	for _, r := range results {
+		resp.Append(r)
 	}
 	return resp, nil
 }
@@ -67,13 +88,21 @@ func (s *Server) moveOne(ctx context.Context, req *Request, src, srcFld, dstFld 
 			req.Log.Error("moveitems: move failed", "src", src, "dst_folder", dstFld, "err", err)
 			status = moveStatusRetry
 		} else {
-			// The item left the source; drop its stored state so the source
-			// Sync doesn't echo a Delete the client already knows about.
+			// The item left the source (or was never there); drop its stored state so
+			// the source Sync doesn't echo a Delete the client already knows about.
 			if derr := s.store.DeleteItem(req.Account.Ref, srcFld, src); derr != nil {
 				req.Log.Warn("moveitems: clearing moved item's source state failed", "src", src, "err", derr)
 			}
 			if newUID != 0 {
 				dstMsgID = serverID(dstFld, newUID)
+			} else {
+				// UID MOVE returned OK but no COPYUID: the source UID was not present
+				// in the mailbox (already moved or deleted by another client). Return
+				// moveStatusInvalidSrc (1) so the client drops this move from its queue.
+				// Status 3 (success) without a DstMsgId is a protocol violation
+				// ([MS-ASCMD] 2.2.3.180.3) that causes iPhones to retry indefinitely.
+				req.Log.Debug("moveitems: source UID not found in mailbox", "src", src, "mailbox", srcMailbox)
+				status = moveStatusInvalidSrc
 			}
 		}
 	}
