@@ -114,8 +114,8 @@ type davFactory func(endpoint, username, password string, tlsConfig *tls.Config)
 func NewServer(cfg *config.Config, mgr *account.Manager, st *store.Store, log *logger.Logger) *Server {
 	s := &Server{
 		cfg: cfg, mgr: mgr, store: st, log: log,
-		newCardDAV: dav.NewCardDAV,
-		newCalDAV:  dav.NewCalDAV,
+		newCardDAV:     dav.NewCardDAV,
+		newCalDAV:      dav.NewCalDAV,
 		syncCache:      make(map[string]*syncCacheEntry),
 		pingParams:     make(map[string]pingParamsEntry),
 		pingLoopCounts: make(map[string]int),

@@ -433,9 +433,9 @@ func normalizeSpacing(s string) string {
 
 // Whitespace normalization patterns used by htmlToText and normalizeSpacing.
 var (
-	htmlSpacesRE   = regexp.MustCompile(`[ \t]+`)
+	htmlSpacesRE    = regexp.MustCompile(`[ \t]+`)
 	htmlBlankLineRE = regexp.MustCompile(`\n[ \t]*(\n[ \t]*)+`)
-	htmlNewlineRE  = regexp.MustCompile(`\n{3,}`)
+	htmlNewlineRE   = regexp.MustCompile(`\n{3,}`)
 )
 
 // skipHTMLNodes is the set of element names whose entire subtrees are discarded

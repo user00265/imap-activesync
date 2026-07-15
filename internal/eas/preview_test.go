@@ -25,13 +25,13 @@ func TestPreview_MarketingHTML(t *testing.T) {
 	got := scrubbedText(raw)
 
 	leaks := []string{
-		"data-link-type",         // CSS selector
-		"!important",             // CSS value modifier
-		"{",                      // CSS brace
-		"display:none",           // CSS property
-		"display: none",          // CSS property (spaced)
-		"@media",                 // CSS at-rule
-		"font-family",            // CSS property
+		"data-link-type",                    // CSS selector
+		"!important",                        // CSS value modifier
+		"{",                                 // CSS brace
+		"display:none",                      // CSS property
+		"display: none",                     // CSS property (spaced)
+		"@media",                            // CSS at-rule
+		"font-family",                       // CSS property
 		"Lorem ipsum dolor sit amet.&nbsp;", // preheader with entities still present
 	}
 	for _, bad := range leaks {
