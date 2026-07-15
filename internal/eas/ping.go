@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"time"
 
+	goimap "github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
+
 	"imap-activesync/internal/eas/wbxml"
 	"imap-activesync/internal/imap"
 	"imap-activesync/internal/store"
@@ -104,8 +107,20 @@ func (s *Server) handlePing(ctx context.Context, req *Request) (*wbxml.Element, 
 	}
 
 	notes := req.Account.Subscribe(mailboxes)
-	req.Log.Debug("ping: waiting", "folders", len(mailboxes), "heartbeat", heartbeat.String())
-	changedMailboxes := pingWait(ctx, notes, mailboxes, heartbeat)
+
+	// Catch-up check: a flag change fired while no Ping goroutine was subscribed
+	// (e.g. a concurrent IMAP client reacted to an expunge milliseconds after the
+	// previous Ping unsubscribed) would have been dropped by fanoutLocked. A
+	// STATUS HIGHESTMODSEQ check here closes that gap: if any mailbox has already
+	// advanced past its stored cursor we return Status=2 without waiting.
+	var changedMailboxes []string
+	if already := s.pingCheckModSeq(ctx, req, mailboxes, collByMailbox); len(already) > 0 {
+		req.Log.Debug("ping: changes already present at subscribe time", "mailboxes", already)
+		changedMailboxes = already
+	} else {
+		req.Log.Debug("ping: waiting", "folders", len(mailboxes), "heartbeat", heartbeat.String())
+		changedMailboxes = pingWait(ctx, notes, mailboxes, heartbeat)
+	}
 	if len(changedMailboxes) == 0 {
 		if ctx.Err() != nil {
 			req.Log.Debug("ping: client disconnected")
@@ -193,6 +208,49 @@ func (s *Server) resolvePingFolders(ref store.AccountRef, collIDs []string) (mai
 		collByMailbox[mb] = cid
 	}
 	return mailboxes, collByMailbox, nil
+}
+
+// pingCheckModSeq does a one-shot STATUS HIGHESTMODSEQ check for every Ping
+// collection and returns the mailbox names whose server-side MODSEQ has already
+// advanced past the stored cursor. Used as a catch-up check immediately after
+// Subscribe so that flag changes that fired while no Ping goroutine was
+// subscribed (dropped by fanoutLocked) are detected before entering the wait.
+// Returns nil when CONDSTORE is not available or no mailbox has advanced.
+func (s *Server) pingCheckModSeq(ctx context.Context, req *Request, mailboxes []string, collByMailbox map[string]string) []string {
+	type entry struct {
+		mailbox    string
+		storedMSEQ uint64
+	}
+	var toCheck []entry
+	for _, mb := range mailboxes {
+		cid, ok := collByMailbox[mb]
+		if !ok {
+			continue
+		}
+		stored, ok, err := s.store.GetCollection(req.Account.Ref, cid)
+		if err != nil || !ok || stored.HighestModSeq == 0 {
+			continue // no CONDSTORE cursor established yet — skip
+		}
+		toCheck = append(toCheck, entry{mailbox: mb, storedMSEQ: stored.HighestModSeq})
+	}
+	if len(toCheck) == 0 {
+		return nil
+	}
+
+	var changed []string
+	_ = req.Account.Do(ctx, func(ctx context.Context, cl *imapclient.Client) error {
+		for _, e := range toCheck {
+			data, err := cl.Status(e.mailbox, &goimap.StatusOptions{HighestModSeq: true}).Wait()
+			if err != nil || data == nil || data.HighestModSeq == 0 {
+				continue // STATUS failed or server doesn't support CONDSTORE
+			}
+			if data.HighestModSeq > e.storedMSEQ {
+				changed = append(changed, e.mailbox)
+			}
+		}
+		return nil
+	})
+	return changed
 }
 
 // pingWait blocks until a watched mailbox changes, the heartbeat expires, or the
