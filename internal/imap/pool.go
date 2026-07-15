@@ -415,6 +415,34 @@ func (p *Pool) worker(warm bool) {
 			}
 			p.releaseWorker(warm)
 			return
+		case <-conn.Client().Closed():
+			// The go-imap read loop exited — the connection is dead (e.g. server
+			// idle-timeout surfaced by OS TCP keepalive, or a server-sent BYE).
+			// Close our wrapper (best-effort LOGOUT + socket close) then act on
+			// the death: transient workers exit; the warm worker reconnects in
+			// place so the warm slot is never left empty.
+			p.setIdle(false)
+			_ = conn.Close()
+			if !warm {
+				p.releaseWorker(warm)
+				return
+			}
+			if clog != nil {
+				clog.Debug("imap pool: warm connection closed, reconnecting")
+			}
+			newConn, dialErr := p.connect(p.ctx)
+			if dialErr != nil {
+				p.onConnectFailed(warm, dialErr)
+				return
+			}
+			conn = newConn
+			if cl := conn.Log(); cl != nil {
+				clog = cl
+			}
+			if clog != nil {
+				clog.Trace("imap pool: data connection ready", "warm", warm)
+			}
+			p.setIdle(true)
 		case req := <-p.jobs:
 			p.setIdle(false)
 			err := req.fn(p.ctx, conn.Client())

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"mime"
+	"net"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -84,6 +85,14 @@ func Dial(cfg DialConfig, log *logger.Logger) (*Conn, error) {
 		// every charset go-message knows, not just the ASCII/UTF-8/Latin-1 the
 		// stdlib default handles.
 		WordDecoder: &mime.WordDecoder{CharsetReader: charset.Reader},
+		// TCP keepalive probes idle sockets so the OS surfaces a dead connection to
+		// the go-imap read loop via a network error, which closes Client.Closed().
+		// Without this, a NAT/firewall that silently drops idle connections leaves
+		// the read loop blocked forever (idleReadTimeout = 0).
+		Dialer: &net.Dialer{
+			Timeout:   30 * time.Second, // preserve go-imap's defaultDialTimeout
+			KeepAlive: 30 * time.Second,
+		},
 	}
 	// At TRACE, mirror the raw IMAP protocol (commands + responses) into the log.
 	// Credentials are redacted and long lines (message bodies) truncated by the

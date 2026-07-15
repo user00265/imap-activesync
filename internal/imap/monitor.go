@@ -344,6 +344,11 @@ func (m *Monitor) handler() *imapclient.UnilateralDataHandler {
 			m.emit(m.currentSelected(), "exists")
 		},
 		Expunge: func(uint32) {
+			// In NOTIFY mode currentSelected() is ""; fanoutLocked no-ops on an
+			// empty mailbox name. RFC 5465 servers send STATUS for non-selected
+			// mailbox changes; the Status handler below carries the real mailbox
+			// name and covers NOTIFY expunge hints. In IDLE mode currentSelected()
+			// is set by watchIdle and the emit is meaningful.
 			m.emit(m.currentSelected(), "expunge")
 		},
 		Fetch: func(msg *imapclient.FetchMessageData) {
