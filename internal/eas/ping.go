@@ -129,6 +129,19 @@ func (s *Server) handlePing(ctx context.Context, req *Request) (*wbxml.Element, 
 		seen[cid] = struct{}{}
 		changedColls = append(changedColls, cid)
 	}
+
+	// Loop detection: if the same collection keeps appearing in Ping Status=2
+	// responses without the phone ever Syncing it, return Status=7 (hierarchy
+	// required). iOS treats Status=7 as a stronger signal than Status=2 — after
+	// FolderSync it re-syncs all subscribed collections instead of going back to
+	// Ping, breaking the Ping→FolderSync→Ping deadlock.
+	// Z-Push solved the same problem in ProcessLoopDetectionIsHierarchySyncAdvised()
+	// (https://jira.z-hub.io/browse/ZP-1077).
+	if s.incPingLoopAny(req.Account.Ref, changedColls) {
+		req.Log.Info("ping: Ping→FolderSync→Ping loop detected — returning hierarchy sync to break deadlock",
+			"changed", changedColls)
+		return pingStatus(pingStatusHierarchy), nil
+	}
 	return pingChanges(changedColls), nil
 }
 
@@ -246,6 +259,45 @@ func pingWait(ctx context.Context, notes <-chan imap.Notification, mailboxes []s
 			return keysOf(changed)
 		}
 	}
+}
+
+// pingLoopThreshold is the number of consecutive Ping Status=2 responses for the
+// same collection without any Sync before the loop detector fires Status=7.
+const pingLoopThreshold = 3
+
+// incPingLoopAny increments the loop counter for each collection and reports
+// whether any has reached the threshold. On threshold: the counters for ALL
+// changed collections are reset so the next firing starts fresh.
+func (s *Server) incPingLoopAny(ref store.AccountRef, collIDs []string) bool {
+	s.pingLoopMu.Lock()
+	defer s.pingLoopMu.Unlock()
+	over := false
+	for _, cid := range collIDs {
+		k := pingLoopKey(ref, cid)
+		s.pingLoopCounts[k]++
+		if s.pingLoopCounts[k] >= pingLoopThreshold {
+			over = true
+		}
+	}
+	if over {
+		for _, cid := range collIDs {
+			delete(s.pingLoopCounts, pingLoopKey(ref, cid))
+		}
+	}
+	return over
+}
+
+// resetPingLoop clears the loop counter for one collection. Called by Sync so
+// the loop detector knows the phone is actually processing the collection.
+func (s *Server) resetPingLoop(ref store.AccountRef, collID string) {
+	s.pingLoopMu.Lock()
+	delete(s.pingLoopCounts, pingLoopKey(ref, collID))
+	s.pingLoopMu.Unlock()
+}
+
+// pingLoopKey is the map key for the loop-count table.
+func pingLoopKey(ref store.AccountRef, collID string) string {
+	return ref.DeviceID + "\x00" + ref.Account + "\x00" + collID
 }
 
 // storePingParams remembers a device's full Ping parameters for later reuse by a

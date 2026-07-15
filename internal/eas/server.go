@@ -78,6 +78,18 @@ type Server struct {
 	// being rejected, which would silently break push.
 	pingMu     sync.Mutex
 	pingParams map[string]pingParamsEntry
+
+	// pingLoopCounts tracks per-(device, account, collection) how many times the
+	// Ping has returned Status=2 (changes) for a collection without any subsequent
+	// Sync for that collection. When the count reaches pingLoopThreshold, the next
+	// Ping returns Status=7 (hierarchy required) instead — iOS interprets this as a
+	// signal to re-sync ALL subscribed collections after FolderSync, breaking the
+	// Ping→FolderSync→Ping deadlock that occurs when the phone's EAS state gets
+	// confused (e.g. after MoveItems errors). Modelled after z-push's
+	// ProcessLoopDetectionIsHierarchySyncAdvised() (ZP-1077,
+	// https://jira.z-hub.io/browse/ZP-1077).
+	pingLoopMu     sync.Mutex
+	pingLoopCounts map[string]int
 }
 
 // pingParamsEntry is one device's remembered Ping parameters.
@@ -104,8 +116,9 @@ func NewServer(cfg *config.Config, mgr *account.Manager, st *store.Store, log *l
 		cfg: cfg, mgr: mgr, store: st, log: log,
 		newCardDAV: dav.NewCardDAV,
 		newCalDAV:  dav.NewCalDAV,
-		syncCache:  make(map[string]*syncCacheEntry),
-		pingParams: make(map[string]pingParamsEntry),
+		syncCache:      make(map[string]*syncCacheEntry),
+		pingParams:     make(map[string]pingParamsEntry),
+		pingLoopCounts: make(map[string]int),
 	}
 	s.handlers = map[string]Handler{
 		"Provision":       s.handleProvision,

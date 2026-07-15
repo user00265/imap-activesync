@@ -88,6 +88,11 @@ func (s *Server) syncCollection(ctx context.Context, req *Request, c *wbxml.Elem
 		return s.syncDav(ctx, req, c, collID, mailbox, s.tasksBackend, renderTaskData, encodeTask, mergeTask), nil
 	}
 
+	// The phone is actively syncing this IMAP collection — reset the Ping loop
+	// counter so repeated Status=2 Pings start fresh. Any Sync attempt (valid key,
+	// stale key, or re-prime) proves the phone is not ignoring the notification.
+	s.resetPingLoop(req.Account.Ref, collID)
+
 	wantChanges, gcPresent := parseGetChanges(c, syncKey)
 
 	// Initial priming: reset state, hand back SyncKey 1 with no data. GetChanges
