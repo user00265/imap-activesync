@@ -2,6 +2,7 @@ package eas
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,12 @@ import (
 	"imap-activesync/internal/imap"
 	"imap-activesync/internal/store"
 )
+
+// errObjectGone is returned by applyFlags when the target UID was not present in
+// the selected mailbox — UID STORE returned OK with zero FETCH responses. The
+// caller must report syncStatusObjectGone (8) rather than success so the client
+// removes the stale item from its queue instead of retrying indefinitely.
+var errObjectGone = errors.New("sync: message not found in mailbox")
 
 // applyClientCommands applies the device's changes (Change/Delete/Fetch) to the
 // backend before server changes are computed, and returns any Responses (for
@@ -55,6 +62,16 @@ func (s *Server) applyClientCommands(ctx context.Context, req *Request, collID, 
 				}
 				ad := cmd.Child(wbxml.TagAirSyncApplicationData)
 				if e := applyFlags(cl, uid, ad); e != nil {
+					if errors.Is(e, errObjectGone) {
+						// UID no longer exists in this mailbox (moved or deleted by
+						// another client). Tell the phone so it clears the stale item.
+						// processed=true so the sync key advances and the per-item
+						// Status=8 is included in the response, not silently dropped.
+						req.Log.Debug("sync: client Change on gone message", "server_id", sid)
+						itemResponses = append(itemResponses, changeError(sid, syncStatusObjectGone))
+						processed = true
+						continue
+					}
 					if imap.IsAuth(e) {
 						return e
 					}
@@ -214,7 +231,9 @@ func commandsNeedWrite(cmds *wbxml.Element) bool {
 }
 
 // applyFlags applies the Read and Flag changes in a client Change's
-// ApplicationData to the message via STORE.
+// ApplicationData to the message via STORE. It returns errObjectGone when the
+// UID is not present in the selected mailbox (STORE returns OK with zero FETCH
+// responses — per RFC 3501 the server always echoes updated flags on a match).
 func applyFlags(cl *imapclient.Client, uid goimap.UID, ad *wbxml.Element) error {
 	if ad == nil {
 		return nil
@@ -225,8 +244,12 @@ func applyFlags(cl *imapclient.Client, uid goimap.UID, ad *wbxml.Element) error 
 		if r == "1" {
 			op = goimap.StoreFlagsAdd
 		}
-		if _, err := cl.Store(us, &goimap.StoreFlags{Op: op, Flags: []goimap.Flag{goimap.FlagSeen}}, nil).Collect(); err != nil {
+		msgs, err := cl.Store(us, &goimap.StoreFlags{Op: op, Flags: []goimap.Flag{goimap.FlagSeen}}, nil).Collect()
+		if err != nil {
 			return err
+		}
+		if len(msgs) == 0 {
+			return errObjectGone
 		}
 	}
 	if flag := ad.Child(wbxml.TagEmailFlag); flag != nil {
@@ -234,8 +257,12 @@ func applyFlags(cl *imapclient.Client, uid goimap.UID, ad *wbxml.Element) error 
 		if len(flag.Children) > 0 {
 			op = goimap.StoreFlagsAdd
 		}
-		if _, err := cl.Store(us, &goimap.StoreFlags{Op: op, Flags: []goimap.Flag{goimap.FlagFlagged}}, nil).Collect(); err != nil {
+		msgs, err := cl.Store(us, &goimap.StoreFlags{Op: op, Flags: []goimap.Flag{goimap.FlagFlagged}}, nil).Collect()
+		if err != nil {
 			return err
+		}
+		if len(msgs) == 0 {
+			return errObjectGone
 		}
 	}
 	return nil
