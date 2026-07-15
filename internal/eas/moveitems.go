@@ -49,7 +49,6 @@ func (s *Server) handleMoveItems(ctx context.Context, req *Request) (*wbxml.Elem
 			continue
 		}
 		dstFld := mv.ChildText(wbxml.TagMoveDstFldId)
-		i, src, srcFld, dstFld := i, src, srcFld, dstFld
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

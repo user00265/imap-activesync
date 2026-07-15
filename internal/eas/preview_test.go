@@ -9,7 +9,7 @@ import (
 // loadTestEmail reads a MIME email fixture from testdata/.
 func loadTestEmail(t *testing.T, name string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/" + name)
+	raw, err := os.ReadFile("testdata/" + name) //nolint:gosec
 	if err != nil {
 		t.Fatalf("loadTestEmail(%q): %v", name, err)
 	}
