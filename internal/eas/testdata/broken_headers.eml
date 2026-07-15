@@ -1,0 +1,15 @@
+Return-Path: <list@example.com>
+
+From: Example Sender <sender@example.com>
+MIME-Version: 1.0
+Content-Type: text/html; charset=UTF-8
+Content-Transfer-Encoding: 7bit
+
+<!DOCTYPE html>
+<html>
+<head><style>a { color: red !important; }</style></head>
+<body>
+  <p>Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p>
+  <p>Ut enim ad minim veniam, quis nostrud exercitation.</p>
+</body>
+</html>

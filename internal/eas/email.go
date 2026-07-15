@@ -13,6 +13,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	nethtml "golang.org/x/net/html"
+
 	goimap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/mail"
@@ -302,7 +304,14 @@ func renderBody(raw []byte, pref bodyPref) (typ int, content string, truncated b
 func extractText(raw []byte) (plain, htmlPart string) {
 	mr, err := mail.CreateReader(bytes.NewReader(raw))
 	if err != nil && !message.IsUnknownCharset(err) {
-		return string(raw), "" // not parseable as MIME; treat whole thing as text
+		// Completely unparseable. Strip the RFC 2822 header block (everything
+		// up to and including the first blank line) so envelope headers —
+		// Return-Path, Received, etc. — never surface as preview text.
+		body := string(afterFirstBlankLine(raw))
+		if looksHTML(body) {
+			return "", body
+		}
+		return body, ""
 	}
 	for {
 		part, err := mr.NextPart()
@@ -342,6 +351,16 @@ func extractText(raw []byte) (plain, htmlPart string) {
 // emoji, and whitespace-collapsed.
 func scrubbedText(raw []byte) string {
 	plain, htmlPart := extractText(raw)
+	// Guard against broken mailers that insert a blank line mid-header-block,
+	// causing the MIME parser to misclassify subsequent headers as body content.
+	// When "plain" starts with recognized RFC 2822 header names, strip the
+	// stray header block and re-route HTML content through htmlToText.
+	if plain != "" {
+		plain = stripMIMEHeaders(plain)
+		if looksHTML(plain) {
+			htmlPart, plain = plain, ""
+		}
+	}
 	var t string
 	if strings.TrimSpace(plain) != "" {
 		// Marketing senders stuff HTML entities into the text/plain preheader
@@ -354,66 +373,175 @@ func scrubbedText(raw []byte) string {
 	return normalizeSpacing(cleanDisplayText(t))
 }
 
-// normalizeSpacing collapses runs of spaces/tabs to one space and 3+ newlines to
-// a blank line, and trims — so decoded preheader padding doesn't leave long gaps.
+// mimeHeaderLineRE matches the first line of a string that looks like a
+// stray RFC 2822 envelope or transport header — a signal that a broken mailer
+// inserted a blank line mid-header-block and the MIME parser classified the
+// remaining headers as body content. Only unambiguous transport names are
+// matched; common phrases like "From the desk of" are intentionally excluded.
+var mimeHeaderLineRE = regexp.MustCompile(
+	`(?i)^(return-path|received|from|to|date|subject|` +
+		`x-original-to|x-forwarded-to|delivered-to|` +
+		`mime-version|content-type|content-transfer-encoding)\s*:`)
+
+// stripMIMEHeaders removes a leading stray RFC 2822 header block from s.
+// When s does not start with a recognized header name, it is returned unchanged.
+func stripMIMEHeaders(s string) string {
+	if !mimeHeaderLineRE.MatchString(s) {
+		return s
+	}
+	if i := strings.Index(s, "\r\n\r\n"); i >= 0 {
+		return s[i+4:]
+	}
+	if i := strings.Index(s, "\n\n"); i >= 0 {
+		return s[i+2:]
+	}
+	return s
+}
+
+// afterFirstBlankLine returns the bytes following the first CRLF+CRLF or LF+LF
+// in raw — the body of an RFC 2822 message after stripping its header block.
+// If no blank line is found, raw is returned unchanged.
+func afterFirstBlankLine(raw []byte) []byte {
+	if i := bytes.Index(raw, []byte("\r\n\r\n")); i >= 0 {
+		return raw[i+4:]
+	}
+	if i := bytes.Index(raw, []byte("\n\n")); i >= 0 {
+		return raw[i+2:]
+	}
+	return raw
+}
+
+// looksHTML reports whether s appears to be an HTML document (starts with a
+// doctype or html tag after trimming whitespace).
+func looksHTML(s string) bool {
+	t := strings.ToLower(strings.TrimSpace(s))
+	return strings.HasPrefix(t, "<!doctype") || strings.HasPrefix(t, "<html")
+}
+
+// normalizeSpacing collapses whitespace so preview text is dense and readable:
+// horizontal whitespace runs → one space, whitespace-only lines (a common
+// artifact of stripping HTML table/div structure) → paragraph break, 3+
+// consecutive newlines → one blank line.
 func normalizeSpacing(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 	s = htmlSpacesRE.ReplaceAllString(s, " ")
+	s = htmlBlankLineRE.ReplaceAllString(s, "\n\n")
 	s = htmlNewlineRE.ReplaceAllString(s, "\n\n")
 	return strings.TrimSpace(s)
 }
 
-// HTML→text scrubbing patterns, compiled once. (Improves on Z-Push's
-// Utils::ConvertHtmlToText, which only drops <style> and strip_tags().)
+// Whitespace normalization patterns used by htmlToText and normalizeSpacing.
 var (
-	htmlBodyRE     = regexp.MustCompile(`(?is)<body[^>]*>(.*?)</body>`)
-	htmlScriptRE   = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
-	htmlStyleRE    = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
-	htmlNoScriptRE = regexp.MustCompile(`(?is)<noscript[^>]*>.*?</noscript>`)
-	htmlHeadRE     = regexp.MustCompile(`(?is)<head[^>]*>.*?</head>`)
-	htmlCommentRE  = regexp.MustCompile(`(?is)<!--.*?-->`)
-	htmlBlockTagRE = regexp.MustCompile(`(?i)<(?:br|/p|/div|/li|/tr|/h[1-6])\s*/?>`)
 	htmlSpacesRE   = regexp.MustCompile(`[ \t]+`)
+	htmlBlankLineRE = regexp.MustCompile(`\n[ \t]*(\n[ \t]*)+`)
 	htmlNewlineRE  = regexp.MustCompile(`\n{3,}`)
 )
 
-// htmlToText converts an HTML body to readable plaintext: narrow to <body>, drop
-// <script>/<style>/<noscript>/<head> and comments (so embedded CSS never shows
-// up as preview text), promote block tags to newlines, strip remaining tags,
-// decode entities, and normalize whitespace.
-func htmlToText(in string) string {
-	b := []byte(in)
-	if m := htmlBodyRE.FindSubmatch(b); m != nil {
-		b = m[1]
-	} else {
-		b = htmlHeadRE.ReplaceAll(b, nil)
-	}
-	b = htmlScriptRE.ReplaceAll(b, nil)
-	b = htmlStyleRE.ReplaceAll(b, nil)
-	b = htmlNoScriptRE.ReplaceAll(b, nil)
-	b = htmlCommentRE.ReplaceAll(b, nil)
-	b = htmlBlockTagRE.ReplaceAll(b, []byte("\n"))
+// skipHTMLNodes is the set of element names whose entire subtrees are discarded
+// when converting HTML to text — they carry no user-visible content.
+var skipHTMLNodes = map[string]bool{
+	"head": true, "style": true, "script": true, "noscript": true,
+	"title": true, "template": true, "meta": true, "link": true,
+}
 
-	var sb strings.Builder
-	sb.Grow(len(b))
-	inTag := false
-	for _, c := range b {
-		switch {
-		case c == '<':
-			inTag = true
-		case c == '>':
-			inTag = false
-		case !inTag:
-			sb.WriteByte(c)
-		}
+// blockHTMLNodes is the set of element names that separate visual paragraphs.
+// Opening and closing one of these contributes a newline to the text stream.
+var blockHTMLNodes = map[string]bool{
+	"p": true, "div": true, "br": true, "hr": true,
+	"h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
+	"tr": true, "li": true, "ul": true, "ol": true, "blockquote": true,
+	"table": true, "section": true, "article": true, "header": true,
+	"footer": true, "aside": true, "main": true, "nav": true, "pre": true,
+}
+
+// htmlToText converts an HTML document to readable plaintext using the HTML5
+// parser. This is strictly better than regex: HTML is not a regular language,
+// so regex on HTML has fundamental failure modes (CSS in <style> blocks leaking
+// as preview text, greedy/lazy matching on nested tags, etc.). The parser
+// naturally separates <head> from <body> as tree nodes — <style>/<script>
+// subtrees are skipped without any pattern matching. The HTML5 error-recovery
+// rules handle the malformed markup that marketing emails routinely produce.
+func htmlToText(in string) string {
+	if in == "" {
+		return ""
 	}
-	out := html.UnescapeString(sb.String())
-	out = strings.ReplaceAll(out, "\r\n", "\n")
-	out = strings.ReplaceAll(out, "\r", "\n")
+	doc, err := nethtml.Parse(strings.NewReader(in))
+	if err != nil {
+		return ""
+	}
+	// The HTML5 parser always synthesises a <body> node, even for bare fragments
+	// and for input that has no explicit <body> tag at all.
+	body := htmlFindNode(doc, "body")
+	if body == nil {
+		body = doc // should not happen; safe fallback: walk the whole tree
+	}
+	var sb strings.Builder
+	sb.Grow(len(in) / 4)
+	htmlWalkText(body, &sb)
+	out := sb.String()
 	out = htmlSpacesRE.ReplaceAllString(out, " ")
+	out = htmlBlankLineRE.ReplaceAllString(out, "\n\n")
 	out = htmlNewlineRE.ReplaceAllString(out, "\n\n")
 	return strings.TrimSpace(out)
+}
+
+// htmlFindNode returns the first element node with the given tag name (depth-first).
+func htmlFindNode(n *nethtml.Node, tag string) *nethtml.Node {
+	if n.Type == nethtml.ElementNode && n.Data == tag {
+		return n
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if found := htmlFindNode(c, tag); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// htmlWalkText appends the human-visible text from n and its subtree to sb.
+// Subtrees rooted at elements in skipHTMLNodes are dropped entirely. Block
+// elements contribute a newline. Elements with an inline display:none are
+// silently skipped (the preheader padding trick used by marketing mailers).
+func htmlWalkText(n *nethtml.Node, sb *strings.Builder) {
+	switch n.Type {
+	case nethtml.TextNode:
+		sb.WriteString(n.Data)
+		return
+	case nethtml.ElementNode:
+		if skipHTMLNodes[n.Data] {
+			return
+		}
+		if htmlAttrHas(n, "style", "display:none") {
+			return
+		}
+		if blockHTMLNodes[n.Data] {
+			sb.WriteByte('\n')
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			htmlWalkText(c, sb)
+		}
+		if blockHTMLNodes[n.Data] {
+			sb.WriteByte('\n')
+		}
+		return
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		htmlWalkText(c, sb)
+	}
+}
+
+// htmlAttrHas reports whether element n has an attribute with the given key
+// whose value (lowercased, spaces removed) contains sub. Used to detect
+// inline display:none without a CSS engine.
+func htmlAttrHas(n *nethtml.Node, key, sub string) bool {
+	for _, a := range n.Attr {
+		if a.Key == key {
+			v := strings.ReplaceAll(strings.ToLower(a.Val), " ", "")
+			return strings.Contains(v, sub)
+		}
+	}
+	return false
 }
 
 // cleanDisplayText keeps human-readable content of ANY language — letters, marks

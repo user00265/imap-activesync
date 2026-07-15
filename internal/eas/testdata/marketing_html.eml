@@ -1,0 +1,109 @@
+MIME-Version: 1.0
+Date: Mon, 01 Jan 2026 00:00:00 +0000
+From: Example Sender <sender@example.com>
+To: Example Recipient <recipient@example.com>
+Subject: Lorem Ipsum Newsletter
+Content-Type: text/html; charset=UTF-8
+Content-Transfer-Encoding: 7bit
+
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"
+  "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style type="text/css">
+    /* CSS that must NEVER appear in a preview */
+    a[data-link-type] {
+      color: inherit !important;
+      text-decoration: none !important;
+      font-size: inherit !important;
+    }
+    span.preheader {
+      display: none !important;
+      max-height: 0px !important;
+      overflow: hidden !important;
+    }
+    .anchor a { color: #575757 !important; text-decoration: none !important; }
+    @media only screen and (max-width: 600px) {
+      .container { width: 100% !important; min-width: 100% !important; }
+      .hero-image { width: 100% !important; height: auto !important; }
+    }
+    @media only screen and (min-width: 601px) {
+      .container { width: 600px !important; }
+    }
+  </style>
+</head>
+<body style="margin: 0px auto; padding: 0px; -webkit-text-size-adjust: none;">
+  <!--
+    Preheader text: hidden in the message body, shown by some email clients
+    as the preview snippet below the subject line. Padded with zero-width
+    invisible characters so it fills the preview without visible whitespace.
+  -->
+  <span class="preheader"
+        style="display:none !important; max-height: 0px; overflow: hidden;">
+    Lorem ipsum dolor sit amet.&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;
+  </span>
+
+  <table width="600" border="0" cellpadding="0" cellspacing="0"
+         class="container" style="margin: 0 auto;">
+    <!-- Hero row -->
+    <tr>
+      <td style="padding: 20px; background-color: #f9f9f9;">
+        <h1 style="font-family: Arial, sans-serif; color: #333333; font-size: 24px;">
+          Lorem Ipsum
+        </h1>
+        <p style="font-family: Arial, sans-serif; color: #555555; font-size: 14px; line-height: 1.6;">
+          Dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor
+          incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam,
+          quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo
+          consequat.
+        </p>
+        <p style="font-family: Arial, sans-serif; color: #555555; font-size: 14px;">
+          Duis aute irure dolor in reprehenderit in voluptate velit esse cillum
+          dolore eu fugiat nulla pariatur.
+        </p>
+        <table border="0" cellpadding="0" cellspacing="0">
+          <tr>
+            <td style="border-radius: 25px; background-color: #0000BF; padding: 12px 24px;">
+              <a href="https://example.com/action" style="color:#ffffff; font-family:Arial, sans-serif;
+                 font-size:14px; text-decoration:none;">
+                Read Now
+              </a>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+
+    <!-- Divider -->
+    <tr>
+      <td style="height: 1px; background-color: #e6e6e6;">&nbsp;</td>
+    </tr>
+
+    <!-- Secondary content -->
+    <tr>
+      <td style="padding: 20px;">
+        <p style="font-family: Arial, sans-serif; color: #555555; font-size: 12px;">
+          Excepteur sint occaecat cupidatat non proident, sunt in culpa qui
+          officia deserunt mollit anim id est laborum.
+        </p>
+      </td>
+    </tr>
+
+    <!-- Footer -->
+    <tr>
+      <td style="padding: 20px; text-align: center; background-color: #eeeeee;">
+        <p style="font-family: Arial, sans-serif; color: #888888; font-size: 11px;">
+          Example Corp &copy; 2026 &mdash; 123 Example Street, Example City, EX 12345
+        </p>
+        <p style="font-family: Arial, sans-serif; color: #888888; font-size: 11px;">
+          <a href="https://example.com/unsubscribe" style="color:#888888;">Unsubscribe</a>
+          &nbsp;&bull;&nbsp;
+          <a href="https://example.com/privacy" style="color:#888888;">Privacy Policy</a>
+        </p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
