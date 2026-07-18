@@ -83,14 +83,25 @@ func (s *Server) itemOpFetch(ctx context.Context, req *Request, fetch *wbxml.Ele
 }
 
 // itemOpFetchItem implements a full-item Fetch (Store=Mailbox, CollectionId +
-// ServerId) — the ItemOperations analogue of a Sync Fetch, returning the whole
-// message's properties ([MS-ASCMD] 2.2.1.10). A well-formed request for a missing
-// item is a server-side miss (Status 3), not a protocol error.
+// ServerId, or a Search-result LongId) — the ItemOperations analogue of a Sync
+// Fetch, returning the whole message's properties ([MS-ASCMD] 2.2.1.10).
+// A LongId returned by Search has the form "collectionId:uid", matching the
+// serverID() format, so we split on ":" to recover both halves.
 func (s *Server) itemOpFetchItem(ctx context.Context, req *Request, fetch *wbxml.Element) *wbxml.Element {
 	collID := fetch.ChildText(wbxml.TagAirSyncCollectionId)
 	serverID := fetch.ChildText(wbxml.TagAirSyncServerId)
 	if collID == "" || serverID == "" {
-		return ioFetchItemError(collID, serverID, ioStatusProtocol)
+		// Fall back to LongId ([MS-ASCMD] 2.2.3.104): "collectionId:uid".
+		longID := fetch.ChildText(wbxml.TagSearchLongId)
+		if longID == "" {
+			return ioFetchItemError(collID, serverID, ioStatusProtocol)
+		}
+		idx := strings.IndexByte(longID, ':')
+		if idx < 0 {
+			return ioFetchItemError("", "", ioStatusProtocol)
+		}
+		collID = longID[:idx]
+		serverID = longID[idx+1:]
 	}
 	mailbox, ok := s.mailboxForCollection(req.Account.Ref, collID)
 	if !ok {
@@ -101,7 +112,20 @@ func (s *Server) itemOpFetchItem(ctx context.Context, req *Request, fetch *wbxml
 	if uid == 0 {
 		return ioFetchItemError(collID, serverID, ioStatusProtocol)
 	}
-	emails, err := s.fetchEmails(ctx, req, mailbox, []goimap.UID{uid}, 0)
+
+	// Parse optional byte-range ([MS-ASCMD] 2.2.3.141) and body preference
+	// before fetching so both can inform the IMAP partial-fetch size.
+	rangeStart, rangeEnd, hasRange := itemOpParseRange(fetch)
+	pref := itemOpBodyPref(fetch)
+	maxBody := 0
+	if hasRange && rangeStart == 0 {
+		maxBody = rangeEnd + 1
+		if pref.truncation == 0 {
+			pref.truncation = rangeEnd + 1
+		}
+	}
+
+	emails, err := s.fetchEmails(ctx, req, mailbox, []goimap.UID{uid}, maxBody)
 	if err != nil {
 		req.Log.Error("itemoperations: item fetch failed", "server_id", serverID, "err", err)
 		return ioFetchItemError(collID, serverID, ioStatusServer)
@@ -112,7 +136,20 @@ func (s *Server) itemOpFetchItem(ctx context.Context, req *Request, fetch *wbxml
 		return ioFetchItemError(collID, serverID, ioStatusServer)
 	}
 	props := wbxml.Node(wbxml.TagItemOperationsProperties)
-	appendEmailProperties(props, em, collID, itemOpBodyPref(fetch))
+	appendEmailProperties(props, em, collID, pref)
+	// Echo the served Range ([MS-ASCMD] 2.2.3.141) so the client knows the
+	// actual byte span returned. Compute from the rendered Body Data length
+	// rather than the requested end to handle messages smaller than the range.
+	if hasRange {
+		actualEnd := rangeEnd
+		if bodyEl := props.Child(wbxml.TagAirSyncBaseBody); bodyEl != nil {
+			if data := bodyEl.ChildText(wbxml.TagAirSyncBaseData); len(data) > 0 {
+				actualEnd = rangeStart + len(data) - 1
+			}
+		}
+		props.Append(wbxml.Text(wbxml.TagItemOperationsRange,
+			fmt.Sprintf("%d-%d", rangeStart, actualEnd)))
+	}
 	return wbxml.Node(wbxml.TagItemOperationsFetch,
 		wbxml.Text(wbxml.TagItemOperationsStatus, strconv.Itoa(ioStatusSuccess)),
 		wbxml.Text(wbxml.TagAirSyncCollectionId, collID),
@@ -135,6 +172,29 @@ func itemOpBodyPref(fetch *wbxml.Element) bodyPref {
 	typ, _ := strconv.Atoi(bp.ChildText(wbxml.TagAirSyncBaseType))
 	tr, _ := strconv.Atoi(bp.ChildText(wbxml.TagAirSyncBaseTruncationSize))
 	return bodyPref{typ: typ, truncation: tr}
+}
+
+// itemOpParseRange reads a "start-end" byte-range from ItemOperations Fetch
+// Options ([MS-ASCMD] 2.2.3.141). Returns (-1, -1, false) when absent or malformed.
+func itemOpParseRange(fetch *wbxml.Element) (start, end int, ok bool) {
+	opts := fetch.Child(wbxml.TagItemOperationsOptions)
+	if opts == nil {
+		return -1, -1, false
+	}
+	raw := opts.ChildText(wbxml.TagItemOperationsRange)
+	if raw == "" {
+		return -1, -1, false
+	}
+	idx := strings.IndexByte(raw, '-')
+	if idx < 0 {
+		return -1, -1, false
+	}
+	s, err1 := strconv.Atoi(raw[:idx])
+	e, err2 := strconv.Atoi(raw[idx+1:])
+	if err1 != nil || err2 != nil || s < 0 || e < s {
+		return -1, -1, false
+	}
+	return s, e, true
 }
 
 func ioFetchItemError(collID, serverID string, status int) *wbxml.Element {
@@ -163,7 +223,10 @@ func (s *Server) itemOpEmptyFolder(ctx context.Context, req *Request, ef *wbxml.
 	}
 	if opts := ef.Child(wbxml.TagItemOperationsOptions); opts != nil {
 		if opts.Child(wbxml.TagItemOperationsDeleteSubFolders) != nil {
-			return emptyFolderResp(collID, ioStatusProtocol)
+			// DeleteSubFolders is a valid spec option but our IMAP backend does
+			// not support recursive deletion; Status 3 (server error) is more
+			// accurate than Status 2 (protocol error) per [MS-ASCMD] 2.2.3.177.8.
+			return emptyFolderResp(collID, ioStatusServer)
 		}
 	}
 	mailbox, ok := s.mailboxForCollection(req.Account.Ref, collID)

@@ -193,3 +193,48 @@ func TestContacts_ChangeGhostsOmittedFields(t *testing.T) {
 		t.Errorf("Email1Address = %q, want alice@example.com preserved (ghosted)", got)
 	}
 }
+
+// TestContacts_SupportedFieldClears verifies [MS-ASCMD] 2.2.3.182: when a
+// <Supported> block declares which fields the client manages, absent fields NOT
+// listed in <Supported> are cleared on a Change — not ghosted.
+func TestContacts_SupportedFieldClears(t *testing.T) {
+	h, coll := contactsHarness(t)
+	key := h.prime(coll)
+
+	// Add a contact with FirstName, LastName, and CompanyName.
+	add := wbxml.Node(wbxml.TagAirSyncAdd,
+		wbxml.Text(wbxml.TagAirSyncClientId, "c1"),
+		contactAppData(
+			wbxml.TagContactsFirstName, "Alice",
+			wbxml.TagContactsLastName, "Anderson",
+			wbxml.TagContactsCompanyName, "Acme",
+		),
+	)
+	rc := h.syncCollection(coll, key, add)
+	sid := rc.Child(wbxml.TagAirSyncResponses).Child(wbxml.TagAirSyncAdd).ChildText(wbxml.TagAirSyncServerId)
+	newKey := rc.ChildText(wbxml.TagAirSyncSyncKey)
+
+	// Send a Change with <Supported> declaring only FirstName.
+	// CompanyName is absent from <Supported> and absent from the Change data,
+	// so the server must clear it ([MS-ASCMD] 2.2.3.182).
+	supported := wbxml.Node(wbxml.TagAirSyncSupported,
+		wbxml.Node(wbxml.TagContactsFirstName),
+	)
+	change := wbxml.Node(wbxml.TagAirSyncChange,
+		wbxml.Text(wbxml.TagAirSyncServerId, sid),
+		contactAppData(wbxml.TagContactsFirstName, "Alicia"),
+	)
+	h.syncWithSupported(coll, newKey, supported, change)
+
+	// Re-prime and fetch to inspect the stored contact.
+	key2 := h.prime(coll)
+	rc2 := h.syncCollection(coll, key2)
+	ad := rc2.Child(wbxml.TagAirSyncCommands).Child(wbxml.TagAirSyncAdd).Child(wbxml.TagAirSyncApplicationData)
+
+	if got := ad.ChildText(wbxml.TagContactsFirstName); got != "Alicia" {
+		t.Errorf("FirstName = %q, want Alicia (changed)", got)
+	}
+	if got := ad.ChildText(wbxml.TagContactsCompanyName); got != "" {
+		t.Errorf("CompanyName = %q, want empty (not in <Supported> and absent from Change → must be cleared)", got)
+	}
+}

@@ -91,15 +91,16 @@ func (s *Server) applyClientCommands(ctx context.Context, req *Request, collID, 
 				uid := uidFromServerID(sid)
 				if uid == 0 {
 					req.Log.Debug("sync: client Delete for unparseable ServerId", "server_id", sid)
+					itemResponses = append(itemResponses, deleteError(sid, syncStatusObjectGone))
 					continue
 				}
 				if e := deleteMessage(cl, uid, mailbox, trash, deletesAsMoves); e != nil {
 					if imap.IsAuth(e) {
 						return e
 					}
-					// Delete has no slot in Responses; a failed delete self-corrects
-					// on the next sync. Log and continue rather than abort the batch.
 					req.Log.Warn("sync: deleting client item failed", "server_id", sid, "err", e)
+					itemResponses = append(itemResponses, deleteError(sid, syncStatusObjectGone))
+					processed = true
 					continue
 				}
 				_ = s.store.DeleteItem(ref, collID, sid)
@@ -213,6 +214,15 @@ func addError(clientID string, status int) *wbxml.Element {
 // changeError reports a failed client Change with a per-item Status.
 func changeError(serverID string, status int) *wbxml.Element {
 	return wbxml.Node(wbxml.TagAirSyncChange,
+		wbxml.Text(wbxml.TagAirSyncServerId, serverID),
+		wbxml.Text(wbxml.TagAirSyncStatus, strconv.Itoa(status)),
+	)
+}
+
+// deleteError reports a failed client Delete with a per-item Status
+// ([MS-ASCMD] 2.2.3.177.17: item-scope Status in the Responses block).
+func deleteError(serverID string, status int) *wbxml.Element {
+	return wbxml.Node(wbxml.TagAirSyncDelete,
 		wbxml.Text(wbxml.TagAirSyncServerId, serverID),
 		wbxml.Text(wbxml.TagAirSyncStatus, strconv.Itoa(status)),
 	)

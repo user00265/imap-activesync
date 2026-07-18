@@ -71,6 +71,14 @@ func (s *Server) moveOne(ctx context.Context, req *Request, src, srcFld, dstFld 
 	dstMailbox, okDst := s.mailboxForCollection(req.Account.Ref, dstFld)
 	uid := uidFromServerID(src)
 
+	// Reject moves from collections that have never been synced: the server has
+	// never issued server IDs for them, so any ServerId in the request was not
+	// given by us ([MS-ASCMD] 2.2.1.11; mirrors Z-Push's HasSyncKey() guard).
+	srcSynced := false
+	if coll, found, _ := s.store.GetCollection(req.Account.Ref, srcFld); found && coll.SyncKey != "" && coll.SyncKey != "0" {
+		srcSynced = true
+	}
+
 	switch {
 	case !okSrc || uid == 0:
 		status = moveStatusInvalidSrc
@@ -78,6 +86,8 @@ func (s *Server) moveOne(ctx context.Context, req *Request, src, srcFld, dstFld 
 		status = moveStatusInvalidDst
 	case srcFld == dstFld:
 		status = moveStatusSameFolder
+	case !srcSynced:
+		status = moveStatusInvalidSrc
 	default:
 		newUID, err := s.doMove(ctx, req, srcMailbox, dstMailbox, uid)
 		if err != nil {

@@ -43,6 +43,9 @@ func IsSupportedVersion(v string) bool {
 // SupportedVersionsValue is the comma-joined MS-ASProtocolVersions header value.
 func SupportedVersionsValue() string { return strings.Join(SupportedVersions, ",") }
 
+// SupportedCommandsValue is the comma-joined MS-ASProtocolCommands header value.
+func SupportedCommandsValue() string { return strings.Join(SupportedCommands, ",") }
+
 // SupportedVersions is advertised in OPTIONS and in re-init POST responses.
 // First pass: 16.1 only, by design.
 var SupportedVersions = []string{Version161}
@@ -67,6 +70,7 @@ var SupportedCommands = []string{
 	"Settings",
 	"Search",
 	"Find",
+	"ResolveRecipients",
 }
 
 // WriteOptions writes the [MS-ASHTTP] OPTIONS discovery response headers

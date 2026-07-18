@@ -389,6 +389,33 @@ func (h *harness) syncWith(collID, syncKey string, opts *wbxml.Element, cmds ...
 	return rc
 }
 
+// syncWithSupported is syncCollection with a <Supported> element inserted as a
+// direct child of <Collection> (before <Commands>), per [MS-ASCMD] 2.2.3.182.
+func (h *harness) syncWithSupported(collID, syncKey string, supported *wbxml.Element, cmds ...*wbxml.Element) *wbxml.Element {
+	h.t.Helper()
+	coll := wbxml.Node(wbxml.TagAirSyncCollection,
+		wbxml.Text(wbxml.TagAirSyncSyncKey, syncKey),
+		wbxml.Text(wbxml.TagAirSyncCollectionId, collID),
+	)
+	if supported != nil {
+		coll.Append(supported)
+	}
+	if len(cmds) > 0 {
+		c := wbxml.Node(wbxml.TagAirSyncCommands)
+		c.Append(cmds...)
+		coll.Append(c)
+	}
+	resp := h.post("Sync", wbxml.Node(wbxml.TagAirSyncSync, wbxml.Node(wbxml.TagAirSyncCollections, coll)))
+	if resp == nil {
+		h.t.Fatalf("Sync: empty response")
+	}
+	rc := resp.Child(wbxml.TagAirSyncCollections).Child(wbxml.TagAirSyncCollection)
+	if rc == nil {
+		h.t.Fatalf("Sync: no Collection in response")
+	}
+	return rc
+}
+
 // plainBodyPreference is a Sync Options element requesting plain-text bodies
 // (airsyncbase:BodyPreference Type 1, [MS-ASAIRS] 2.2.2.7).
 func plainBodyPreference() *wbxml.Element {

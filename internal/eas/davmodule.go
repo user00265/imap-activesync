@@ -203,15 +203,25 @@ func (s *Server) syncDav(
 	backendFn func(*Request) (dav.Backend, error),
 	render func([]byte) *wbxml.Element,
 	encode func(*wbxml.Element) ([]byte, error),
-	merge func([]byte, *wbxml.Element) ([]byte, error),
+	merge func([]byte, *wbxml.Element, []string) ([]byte, error),
 ) *wbxml.Element {
 	ref := req.Account.Ref
 	syncKey := c.ChildText(wbxml.TagAirSyncSyncKey)
 	window := parseWindowSize(c)
 
+	// Extract the optional <Supported> field list ([MS-ASCMD] 2.2.3.182). If
+	// present it is persisted with the collection so future Syncs without a
+	// <Supported> block still honour the declaration.
+	sentSupported := parseSupportedFields(c)
+
 	if syncKey == "0" {
 		_ = s.store.ClearItems(ref, collID)
-		_ = s.store.PutCollection(ref, store.Collection{CollectionID: collID, Mailbox: davPath, SyncKey: "1"})
+		_ = s.store.PutCollection(ref, store.Collection{
+			CollectionID:    collID,
+			Mailbox:         davPath,
+			SyncKey:         "1",
+			SupportedFields: sentSupported,
+		})
 		return collResponse(collID, "1")
 	}
 
@@ -219,6 +229,13 @@ func (s *Server) syncDav(
 	if err != nil || !has || syncKey != stored.SyncKey {
 		return collStatus(collID, "0", syncStatusInvalidKey)
 	}
+
+	// A new <Supported> block supersedes the stored one; otherwise carry forward
+	// whatever was stored from an earlier Sync.
+	if len(sentSupported) > 0 {
+		stored.SupportedFields = sentSupported
+	}
+	supported := stored.SupportedFields
 
 	backend, err := backendFn(req)
 	if err != nil {
@@ -230,7 +247,7 @@ func (s *Server) syncDav(
 	// are reported in `responses`; the batch never aborts as a unit. Item-state
 	// writes are accumulated (not persisted inline) and the client commands are
 	// overlaid onto the diff baseline below so the diff still suppresses echoes.
-	responses, clientProcessed, clientPuts, clientDeletes := s.applyDavCommands(ctx, ref, backend, collID, davPath, c, encode, merge)
+	responses, clientProcessed, clientPuts, clientDeletes := s.applyDavCommands(ctx, ref, backend, collID, davPath, c, encode, merge, supported)
 
 	commands, more, serverPuts, serverDeletes, err := s.davChanges(ctx, ref, backend, collID, davPath, window, render, clientPuts, clientDeletes)
 	if err != nil {
@@ -246,7 +263,7 @@ func (s *Server) syncDav(
 	// Commit all item-state changes (client + server) and the new SyncKey in ONE
 	// transaction — like Mail's CommitSync — so a crash can't leave the key ahead
 	// of the item state, and the windowed writes cost one fsync, not N.
-	newKey := incKey(stored.SyncKey)
+	stored.SyncKey = incKey(stored.SyncKey)
 	puts := make([]store.Item, 0, len(clientPuts)+len(serverPuts))
 	puts = append(puts, clientPuts...)
 	puts = append(puts, serverPuts...)
@@ -255,8 +272,24 @@ func (s *Server) syncDav(
 	for _, d := range clientDeletes {
 		deletes = append(deletes, d.ServerID)
 	}
-	_ = s.store.CommitSync(ref, store.Collection{CollectionID: collID, Mailbox: davPath, SyncKey: newKey}, puts, deletes)
-	return collResponseFull(collID, newKey, responses, commands, more)
+	_ = s.store.CommitSync(ref, stored, puts, deletes)
+	return collResponseFull(collID, stored.SyncKey, responses, commands, more)
+}
+
+// parseSupportedFields extracts the <Supported> child tag names from a Sync
+// Collection element ([MS-ASCMD] 2.2.3.182). Returns nil when absent.
+func parseSupportedFields(c *wbxml.Element) []string {
+	sup := c.Child(wbxml.TagAirSyncSupported)
+	if sup == nil || len(sup.Children) == 0 {
+		return nil
+	}
+	fields := make([]string, 0, len(sup.Children))
+	for _, ch := range sup.Children {
+		if name := ch.Tag.Name(); name != "" {
+			fields = append(fields, name)
+		}
+	}
+	return fields
 }
 
 // applyDavCommands writes the device's Add/Change/Delete commands to a DAV
@@ -268,7 +301,8 @@ func (s *Server) syncDav(
 func (s *Server) applyDavCommands(
 	ctx context.Context, ref store.AccountRef, backend dav.Backend, collID, davPath string, c *wbxml.Element,
 	encode func(*wbxml.Element) ([]byte, error),
-	merge func([]byte, *wbxml.Element) ([]byte, error),
+	merge func([]byte, *wbxml.Element, []string) ([]byte, error),
+	supported []string,
 ) (*wbxml.Element, bool, []store.Item, []store.Item) {
 	cmds := c.Child(wbxml.TagAirSyncCommands)
 	if cmds == nil || len(cmds.Children) == 0 {
@@ -332,7 +366,7 @@ func (s *Server) applyDavCommands(
 			if len(existing) == 0 {
 				continue
 			}
-			data, err := merge(existing[0].Data, ad)
+			data, err := merge(existing[0].Data, ad, supported)
 			if err != nil {
 				responses.Append(changeError(serverID, syncStatusConversion))
 				processed = true

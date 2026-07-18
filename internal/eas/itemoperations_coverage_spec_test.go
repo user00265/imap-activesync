@@ -180,8 +180,10 @@ func TestItemOperations_EmptyFolderContentsDeletesAll(t *testing.T) {
 }
 
 // TestItemOperations_EmptyFolderDeleteSubFoldersRejected verifies the unsupported
-// DeleteSubFolders option is rejected (Status 2) rather than silently ignored
-// while reporting success.
+// DeleteSubFolders option is rejected (Status 3) rather than silently ignored
+// while reporting success. Status 3 (server error) is more accurate than Status 2
+// (protocol error) for a valid spec option that the backend cannot fulfil
+// ([MS-ASCMD] 2.2.3.177.8).
 func TestItemOperations_EmptyFolderDeleteSubFoldersRejected(t *testing.T) {
 	h, inbox := emailHarness(t)
 	seedEmail(h, "INBOX", "a@example.com", "bob@example.com", "Keep", "Body.")
@@ -198,8 +200,8 @@ func TestItemOperations_EmptyFolderDeleteSubFoldersRejected(t *testing.T) {
 	if ef == nil {
 		t.Fatal("no EmptyFolderContents response element")
 	}
-	if got := ef.ChildText(wbxml.TagItemOperationsStatus); got != "2" {
-		t.Errorf("DeleteSubFolders Status = %q, want 2 (unsupported option rejected)", got)
+	if got := ef.ChildText(wbxml.TagItemOperationsStatus); got != "3" {
+		t.Errorf("DeleteSubFolders Status = %q, want 3 (server error — unsupported option)", got)
 	}
 	if n := len(h.imapMessages("INBOX")); n != 1 {
 		t.Errorf("Inbox lost messages on a rejected request: have %d, want 1 preserved", n)

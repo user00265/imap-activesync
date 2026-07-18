@@ -37,11 +37,12 @@ const backendRetryAfter = 30 * time.Second
 
 // Request is the decoded context passed to a command handler.
 type Request struct {
-	Wire    *wire.Request
-	Root    *wbxml.Element  // decoded WBXML body (nil for bodyless commands)
-	Account *account.Handle // resolved account
-	HTTP    *http.Request
-	Log     *logger.Logger // request-scoped: carries req id + command + device
+	Wire            *wire.Request
+	Root            *wbxml.Element  // decoded WBXML body (nil for bodyless commands)
+	Account         *account.Handle // resolved account
+	HTTP            *http.Request
+	Log             *logger.Logger    // request-scoped: carries req id + command + device
+	ResponseHeaders map[string]string // extra headers the handler wants on the HTTP response
 }
 
 // Handler processes one EAS command and returns the WBXML response root.
@@ -121,22 +122,24 @@ func NewServer(cfg *config.Config, mgr *account.Manager, st *store.Store, log *l
 		pingLoopCounts: make(map[string]int),
 	}
 	s.handlers = map[string]Handler{
-		"Provision":       s.handleProvision,
-		"FolderSync":      s.handleFolderSync,
-		"FolderCreate":    s.handleFolderCreate,
-		"FolderUpdate":    s.handleFolderUpdate,
-		"FolderDelete":    s.handleFolderDelete,
-		"Sync":            s.handleSync,
-		"Ping":            s.handlePing,
-		"SendMail":        s.handleSendMail,
-		"SmartReply":      s.handleSmartReply,
-		"SmartForward":    s.handleSmartForward,
-		"MoveItems":       s.handleMoveItems,
-		"MeetingResponse": s.handleMeetingResponse,
-		"GetItemEstimate": s.handleGetItemEstimate,
-		"ItemOperations":  s.handleItemOperations,
-		"Settings":        s.handleSettings,
-		"Search":          s.handleSearch,
+		"Provision":         s.handleProvision,
+		"FolderSync":        s.handleFolderSync,
+		"FolderCreate":      s.handleFolderCreate,
+		"FolderUpdate":      s.handleFolderUpdate,
+		"FolderDelete":      s.handleFolderDelete,
+		"Sync":              s.handleSync,
+		"Ping":              s.handlePing,
+		"SendMail":          s.handleSendMail,
+		"SmartReply":        s.handleSmartReply,
+		"SmartForward":      s.handleSmartForward,
+		"MoveItems":         s.handleMoveItems,
+		"MeetingResponse":   s.handleMeetingResponse,
+		"GetItemEstimate":   s.handleGetItemEstimate,
+		"ItemOperations":    s.handleItemOperations,
+		"Settings":          s.handleSettings,
+		"Search":            s.handleSearch,
+		"Find":              s.handleFind,
+		"ResolveRecipients": s.handleResolveRecipients,
 	}
 	return s
 }
@@ -249,12 +252,16 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 
 	rlog.Debug("eas: dispatch")
 	s.traceEAS(rlog, "recv", root)
-	resp, err := handler(r.Context(), &Request{Wire: req, Root: root, Account: handle, HTTP: r, Log: rlog})
+	easReq := &Request{Wire: req, Root: root, Account: handle, HTTP: r, Log: rlog}
+	resp, err := handler(r.Context(), easReq)
 	if err != nil {
 		s.writeHandlerError(w, rlog, err, time.Since(start))
 		return
 	}
 
+	for k, v := range easReq.ResponseHeaders {
+		w.Header().Set(k, v)
+	}
 	s.writeWBXML(w, resp, rlog)
 	rlog.Trace("eas: request completed", "elapsed", time.Since(start).String())
 }

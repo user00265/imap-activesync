@@ -24,7 +24,7 @@ func TestGetMissing_ReturnsZeroFalseNotError(t *testing.T) {
 	if a, found, err := s.GetAccount(ref); found || err != nil || a != (store.Account{}) {
 		t.Errorf("GetAccount(missing) = (%+v, %v, %v), want (zero,false,nil)", a, found, err)
 	}
-	if c, found, err := s.GetCollection(ref, "1"); found || err != nil || c != (store.Collection{}) {
+	if c, found, err := s.GetCollection(ref, "1"); found || err != nil || c.CollectionID != "" || c.SyncKey != "" {
 		t.Errorf("GetCollection(missing) = (%+v, %v, %v), want (zero,false,nil)", c, found, err)
 	}
 	if it, found, err := s.GetItem(ref, "1", "X"); found || err != nil || it != (store.Item{}) {

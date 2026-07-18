@@ -11,6 +11,7 @@ import (
 	"imap-activesync/internal/account"
 	"imap-activesync/internal/dav"
 	"imap-activesync/internal/eas/wbxml"
+	"imap-activesync/internal/eas/wire"
 	"imap-activesync/internal/imap"
 	"imap-activesync/internal/store"
 )
@@ -85,6 +86,13 @@ func (s *Server) handleFolderSync(ctx context.Context, req *Request) (*wbxml.Ele
 			req.Log.Error("foldersync: persisting hierarchy failed", "key", newKey, "err", err)
 			return folderSyncStatus(fsStatusServer), nil
 		}
+		// [MS-ASHTTP] §3.2.5.1: re-send version/command headers on SyncKey 0 so
+		// the device learns the server's capabilities after a post-reset re-prime.
+		if req.ResponseHeaders == nil {
+			req.ResponseHeaders = make(map[string]string)
+		}
+		req.ResponseHeaders[wire.HeaderProtocolVersions] = wire.SupportedVersionsValue()
+		req.ResponseHeaders[wire.HeaderProtocolCommands] = wire.SupportedCommandsValue()
 		return folderSyncResponse(newKey, folders, nil, nil), nil
 
 	case !hasStored || reqKey != stored.SyncKey:

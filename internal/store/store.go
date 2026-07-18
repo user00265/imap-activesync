@@ -31,9 +31,10 @@ var (
 	bucketFolderHier  = []byte("folderhier")
 	bucketCollections = []byte("collections")
 	bucketItems       = []byte("items")
+	bucketContacts    = []byte("contacts")
 )
 
-var allBuckets = [][]byte{bucketMeta, bucketAccounts, bucketFolderHier, bucketCollections, bucketItems}
+var allBuckets = [][]byte{bucketMeta, bucketAccounts, bucketFolderHier, bucketCollections, bucketItems, bucketContacts}
 
 // AccountRef identifies a registered (device, account) pair — the unit of
 // isolation. The same physical device with multiple accounts yields multiple
@@ -83,15 +84,16 @@ type FolderHierarchy struct {
 // paging; FilterDays records the device's sync window (a change forces a
 // re-backfill). DAV collections ignore these and keep per-item rows.
 type Collection struct {
-	CollectionID      string `json:"collection_id"`
-	Mailbox           string `json:"mailbox"`
-	SyncKey           string `json:"sync_key"`
-	UIDValidity       uint32 `json:"uid_validity"`
-	HighestModSeq     uint64 `json:"highest_mod_seq,omitempty"`
-	HighestSentUID    uint32 `json:"highest_sent_uid,omitempty"`
-	BackfillCursorUID uint32 `json:"backfill_cursor_uid,omitempty"`
-	BackfillDone      bool   `json:"backfill_done,omitempty"`
-	FilterDays        int    `json:"filter_days,omitempty"`
+	CollectionID      string   `json:"collection_id"`
+	Mailbox           string   `json:"mailbox"`
+	SyncKey           string   `json:"sync_key"`
+	UIDValidity       uint32   `json:"uid_validity"`
+	HighestModSeq     uint64   `json:"highest_mod_seq,omitempty"`
+	HighestSentUID    uint32   `json:"highest_sent_uid,omitempty"`
+	BackfillCursorUID uint32   `json:"backfill_cursor_uid,omitempty"`
+	BackfillDone      bool     `json:"backfill_done,omitempty"`
+	FilterDays        int      `json:"filter_days,omitempty"`
+	SupportedFields   []string `json:"supported_fields,omitempty"`
 }
 
 // Item is the last-synced state of one item, used to detect Add/Change/Delete

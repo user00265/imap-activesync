@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	goimap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -61,7 +62,7 @@ func (s *Server) handleSearch(ctx context.Context, req *Request) (*wbxml.Element
 // (Dovecot FTS rides plain TEXT/BODY) and ESEARCH when advertised — then returns
 // windowed results with inline email/notes properties.
 func (s *Server) searchMailbox(ctx context.Context, req *Request, store *wbxml.Element) *wbxml.Element {
-	freeText, collID := parseSearchQuery(store.Child(wbxml.TagSearchQuery))
+	freeText, collID, since, before := parseSearchQuery(store.Child(wbxml.TagSearchQuery))
 	if freeText == "" {
 		req.Log.Debug("search: empty free-text query")
 		return searchStoreStatus(searchStatusStoreInvalid)
@@ -82,7 +83,7 @@ func (s *Server) searchMailbox(ctx context.Context, req *Request, store *wbxml.E
 		collID = s.inboxCollection(req.Account.Ref) // label results with the INBOX collection
 	}
 
-	uids, ranked, err := s.imapSearch(ctx, req, mailbox, freeText)
+	uids, ranked, err := s.imapSearch(ctx, req, mailbox, freeText, since, before)
 	if err != nil {
 		req.Log.Error("search: imap search failed", "mailbox", mailbox, "err", err)
 		return searchStoreStatus(searchStatusServer)
@@ -166,8 +167,9 @@ func searchResult(storeResp *wbxml.Element) *wbxml.Element {
 // full-text index when present; ESEARCH (RETURN ALL) is used when advertised.
 // When the server advertises SEARCH=FUZZY (RFC 6203) the query is sent fuzzy with
 // RELEVANCY, and the returned order is preserved (ranked = true) so the most
-// relevant matches surface first.
-func (s *Server) imapSearch(ctx context.Context, req *Request, mailbox, freeText string) (uids []goimap.UID, ranked bool, err error) {
+// relevant matches surface first. Non-zero since/before values map to IMAP
+// SINCE/BEFORE date criteria ([MS-ASCMD] Search GreaterThan/LessThan).
+func (s *Server) imapSearch(ctx context.Context, req *Request, mailbox, freeText string, since, before time.Time) (uids []goimap.UID, ranked bool, err error) {
 	err = req.Account.Do(ctx, func(_ context.Context, cl *imapclient.Client) error {
 		if _, e := cl.Select(mailbox, &goimap.SelectOptions{ReadOnly: true}).Wait(); e != nil {
 			return e
@@ -181,6 +183,12 @@ func (s *Server) imapSearch(ctx context.Context, req *Request, mailbox, freeText
 		}
 
 		criteria := &goimap.SearchCriteria{Text: tokenize(freeText)}
+		if !since.IsZero() {
+			criteria.Since = since
+		}
+		if !before.IsZero() {
+			criteria.Before = before
+		}
 		var opts *goimap.SearchOptions
 		esearch := caps.Has(goimap.CapESearch) || caps.Has(goimap.CapIMAP4rev2)
 		if esearch {
@@ -220,11 +228,15 @@ func sortByRelevancy(uids []goimap.UID, scores []uint32) {
 	copy(uids, ru)
 }
 
-// parseSearchQuery extracts the free-text terms and an optional CollectionId,
-// descending through And/Or wrappers.
-func parseSearchQuery(q *wbxml.Element) (freeText, collID string) {
+// parseSearchQuery extracts the free-text terms, an optional CollectionId, and
+// optional date-range bounds (GreaterThan → since, LessThan → before) from the
+// Search Query element, descending through And/Or wrappers.
+//
+// Date values follow EAS compact-date format (RFC 3339 / ISO 8601) as the
+// content of a <Value> child; <DateReceived/> marks the field being filtered.
+func parseSearchQuery(q *wbxml.Element) (freeText, collID string, since, before time.Time) {
 	if q == nil {
-		return "", ""
+		return
 	}
 	var walk func(e *wbxml.Element)
 	walk = func(e *wbxml.Element) {
@@ -238,13 +250,31 @@ func parseSearchQuery(q *wbxml.Element) (freeText, collID string) {
 				if collID == "" {
 					collID = c.Str()
 				}
+			case wbxml.TagSearchGreaterThan:
+				// <GreaterThan><DateReceived/><Value>…</Value></GreaterThan>
+				if since.IsZero() {
+					if v := c.ChildText(wbxml.TagSearchValue); v != "" {
+						if t, err := time.Parse(time.RFC3339, v); err == nil {
+							since = t
+						}
+					}
+				}
+			case wbxml.TagSearchLessThan:
+				// <LessThan><DateReceived/><Value>…</Value></LessThan>
+				if before.IsZero() {
+					if v := c.ChildText(wbxml.TagSearchValue); v != "" {
+						if t, err := time.Parse(time.RFC3339, v); err == nil {
+							before = t
+						}
+					}
+				}
 			default:
 				walk(c)
 			}
 		}
 	}
 	walk(q)
-	return freeText, collID
+	return
 }
 
 func parseRange(opts *wbxml.Element) (start, end int) {

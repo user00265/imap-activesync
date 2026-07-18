@@ -91,6 +91,7 @@ func (s *Server) submitOutbound(ctx context.Context, req *Request, root *wbxml.E
 		return code
 	}
 	req.Log.Notice("mail sent", "from", from, "recipients", len(to))
+	s.learnSentContacts(req, raw)
 	if root.Child(wbxml.TagComposeMailSaveInSentItems) != nil {
 		s.saveToSent(ctx, req, outMsg)
 	}
@@ -221,6 +222,30 @@ func (s *Server) saveToSent(ctx context.Context, req *Request, msg []byte) {
 			req.Log.Warn("sendmail: save to Sent skipped — mailbox full", "mailbox", mailbox, "err", err)
 		} else {
 			req.Log.Warn("sendmail: save to Sent failed", "err", err)
+		}
+	}
+}
+
+// learnSentContacts extracts To/Cc/Bcc addresses from a successfully-sent
+// message and upserts them into the learned contact store. Names from outgoing
+// mail are the highest-quality signal — the user deliberately chose them.
+func (s *Server) learnSentContacts(req *Request, raw []byte) {
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return
+	}
+	account := req.Account.Ref.Account
+	for _, hdr := range []string{"To", "Cc", "Bcc"} {
+		list, _ := msg.Header.AddressList(hdr)
+		for _, a := range list {
+			if a.Address == "" {
+				continue
+			}
+			_ = s.store.UpsertContact(account, store.Contact{
+				Email:       a.Address,
+				DisplayName: a.Name,
+				Source:      store.ContactSourceSent,
+			})
 		}
 	}
 }

@@ -90,15 +90,16 @@ func renderTaskData(data []byte) *wbxml.Element {
 func encodeTask(ad *wbxml.Element) ([]byte, error) {
 	cal := newCalendar()
 	todo := ical.NewComponent(ical.CompToDo)
-	applyTaskToTodo(todo, ad)
+	applyTaskToTodo(todo, ad, nil)
 	ensureTodoDefaults(todo)
 	cal.Children = append(cal.Children, todo)
 	return encodeICal(cal)
 }
 
 // mergeTask overlays an EAS Tasks ApplicationData onto an existing VTODO (Sync
-// Change), ghosting fields the client did not send.
-func mergeTask(existing []byte, ad *wbxml.Element) ([]byte, error) {
+// Change). Fields in `supported` that are absent from `ad` are ghosted; absent
+// fields NOT in `supported` (when non-empty) are cleared ([MS-ASCMD] 2.2.3.182).
+func mergeTask(existing []byte, ad *wbxml.Element, supported []string) ([]byte, error) {
 	cal, err := ical.NewDecoder(bytes.NewReader(existing)).Decode()
 	if err != nil {
 		return nil, err
@@ -108,7 +109,7 @@ func mergeTask(existing []byte, ad *wbxml.Element) ([]byte, error) {
 		todo = ical.NewComponent(ical.CompToDo)
 		cal.Children = append(cal.Children, todo)
 	}
-	applyTaskToTodo(todo, ad)
+	applyTaskToTodo(todo, ad, makeSupportedSet(supported))
 	ensureTodoDefaults(todo)
 	return encodeICal(cal)
 }
@@ -125,13 +126,18 @@ func ensureTodoDefaults(todo *ical.Component) {
 }
 
 // applyTaskToTodo writes the present EAS task fields onto todo, leaving omitted
-// (ghosted) fields untouched.
-func applyTaskToTodo(todo *ical.Component, ad *wbxml.Element) {
+// (ghosted) fields untouched. When supported is non-nil, absent fields NOT in
+// supported are cleared ([MS-ASCMD] 2.2.3.182). Time fields are always ghosted.
+func applyTaskToTodo(todo *ical.Component, ad *wbxml.Element, supported map[string]bool) {
 	if e := ad.Child(wbxml.TagTasksSubject); e != nil {
 		setCompOrDel(todo, ical.PropSummary, e.Str())
+	} else if shouldClear(wbxml.TagTasksSubject, supported) {
+		todo.Props.Del(ical.PropSummary)
 	}
 	if e := ad.Child(wbxml.TagTasksImportance); e != nil {
 		todo.Props.SetText(ical.PropPriority, strconv.Itoa(priorityFromImportance(e.Str())))
+	} else if shouldClear(wbxml.TagTasksImportance, supported) {
+		todo.Props.Del(ical.PropPriority)
 	}
 	setTaskTime(todo, ical.PropDateTimeStart, ad, wbxml.TagTasksUtcStartDate, wbxml.TagTasksStartDate)
 	setTaskTime(todo, ical.PropDue, ad, wbxml.TagTasksUtcDueDate, wbxml.TagTasksDueDate)
@@ -140,9 +146,13 @@ func applyTaskToTodo(todo *ical.Component, ad *wbxml.Element) {
 	}
 	if e := ad.Child(wbxml.TagTasksSensitivity); e != nil {
 		todo.Props.SetText(ical.PropClass, classFromSensitivity(e.Str()))
+	} else if shouldClear(wbxml.TagTasksSensitivity, supported) {
+		todo.Props.Del(ical.PropClass)
 	}
 	if b := ad.Child(wbxml.TagAirSyncBaseBody); b != nil {
 		setCompOrDel(todo, ical.PropDescription, sanitizeText(b.ChildText(wbxml.TagAirSyncBaseData)))
+	} else if shouldClear(wbxml.TagAirSyncBaseBody, supported) {
+		todo.Props.Del(ical.PropDescription)
 	}
 	if c := ad.Child(wbxml.TagTasksCategories); c != nil {
 		var cats []string
@@ -152,6 +162,8 @@ func applyTaskToTodo(todo *ical.Component, ad *wbxml.Element) {
 			}
 		}
 		setCompOrDel(todo, ical.PropCategories, strings.Join(cats, ","))
+	} else if shouldClear(wbxml.TagTasksCategories, supported) {
+		todo.Props.Del(ical.PropCategories)
 	}
 	applyTaskReminder(todo, ad)
 	if rec := ad.Child(wbxml.TagTasksRecurrence); rec != nil {

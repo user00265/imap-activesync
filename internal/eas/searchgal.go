@@ -17,7 +17,7 @@ import (
 // against the user's CardDAV address books (the EAS "Global Address List"). We
 // fetch the contacts, match in memory, window the result, and return gal: results.
 func (s *Server) searchGAL(ctx context.Context, req *Request, store *wbxml.Element) *wbxml.Element {
-	freeText, _ := parseSearchQuery(store.Child(wbxml.TagSearchQuery))
+	freeText, _, _, _ := parseSearchQuery(store.Child(wbxml.TagSearchQuery))
 	if strings.TrimSpace(freeText) == "" {
 		req.Log.Debug("search gal: empty free-text query")
 		return searchStoreStatus(searchStatusStoreInvalid)

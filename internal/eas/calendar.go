@@ -156,7 +156,7 @@ func exceptionDates(master *ical.Event) []time.Time {
 func encodeCalendar(ad *wbxml.Element) ([]byte, error) {
 	cal := newCalendar()
 	event := ical.NewEvent()
-	applyCalendarToEvent(event, ad, resolveWriteZone(cal, ad))
+	applyCalendarToEvent(event, ad, resolveWriteZone(cal, ad), nil)
 	ensureEventDefaults(event)
 	cal.Children = append(cal.Children, event.Component)
 	applyExceptions(cal, event, ad)
@@ -164,10 +164,10 @@ func encodeCalendar(ad *wbxml.Element) ([]byte, error) {
 }
 
 // mergeCalendar overlays an EAS Calendar ApplicationData onto an existing
-// VCALENDAR (Sync Change). Only fields present in the ApplicationData are
-// touched; omitted fields are ghosted and retain their stored value, as do any
-// iCalendar properties this bridge does not map.
-func mergeCalendar(existing []byte, ad *wbxml.Element) ([]byte, error) {
+// VCALENDAR (Sync Change). Fields in `supported` that are absent from `ad` are
+// ghosted; absent fields NOT in `supported` (when non-empty) are cleared
+// ([MS-ASCMD] 2.2.3.182). When supported is empty all absent fields are ghosted.
+func mergeCalendar(existing []byte, ad *wbxml.Element, supported []string) ([]byte, error) {
 	cal, err := ical.NewDecoder(bytes.NewReader(existing)).Decode()
 	if err != nil {
 		return nil, err
@@ -178,7 +178,7 @@ func mergeCalendar(existing []byte, ad *wbxml.Element) ([]byte, error) {
 		cal.Children = append(cal.Children, ev.Component)
 		event = ev
 	}
-	applyCalendarToEvent(event, ad, resolveWriteZone(cal, ad))
+	applyCalendarToEvent(event, ad, resolveWriteZone(cal, ad), makeSupportedSet(supported))
 	ensureEventDefaults(event)
 	applyExceptions(cal, event, ad)
 	return encodeICal(cal)
@@ -222,7 +222,7 @@ func applyExceptions(cal *ical.Calendar, master *ical.Event, ad *wbxml.Element) 
 		ov := ical.NewEvent()
 		ov.Props.SetText(ical.PropUID, uid)
 		setRecurrenceID(ov, est, allDay)
-		applyCalendarToEvent(ov, ex, nil)
+		applyCalendarToEvent(ov, ex, nil, nil)
 		ensureEventDefaults(ov)
 		cal.Children = append(cal.Children, ov.Component)
 	}
@@ -312,8 +312,11 @@ func ensureEventDefaults(event *ical.Event) {
 }
 
 // applyCalendarToEvent writes the present EAS calendar fields onto event,
-// leaving omitted (ghosted) fields untouched.
-func applyCalendarToEvent(event *ical.Event, ad *wbxml.Element, loc *time.Location) {
+// leaving omitted (ghosted) fields untouched. When supported is non-nil, absent
+// fields NOT in supported are cleared ([MS-ASCMD] 2.2.3.182). Time fields
+// (StartTime, EndTime) are always ghosted since clearing them produces an
+// invalid VEVENT.
+func applyCalendarToEvent(event *ical.Event, ad *wbxml.Element, loc *time.Location, supported map[string]bool) {
 	if uid := firstNonEmpty(ad.ChildText(wbxml.TagCalendarUID), ad.ChildText(wbxml.TagCalendarClientUid)); uid != "" {
 		event.Props.SetText(ical.PropUID, uid)
 	}
@@ -322,10 +325,12 @@ func applyCalendarToEvent(event *ical.Event, ad *wbxml.Element, loc *time.Locati
 	setEventTime(event, ical.PropDateTimeStart, ad, wbxml.TagCalendarStartTime, allDay, loc)
 	setEventTime(event, ical.PropDateTimeEnd, ad, wbxml.TagCalendarEndTime, allDay, loc)
 
-	setICalText(event, ical.PropSummary, ad, wbxml.TagCalendarSubject)
+	setICalText(event, ical.PropSummary, ad, wbxml.TagCalendarSubject, supported)
 
 	if loc := ad.Child(wbxml.TagAirSyncBaseLocation); loc != nil {
 		setOrDel(event, ical.PropLocation, sanitizeText(loc.ChildText(wbxml.TagAirSyncBaseDisplayName)))
+	} else if shouldClear(wbxml.TagAirSyncBaseLocation, supported) {
+		event.Props.Del(ical.PropLocation)
 	}
 	if e := ad.Child(wbxml.TagCalendarBusyStatus); e != nil {
 		if e.Str() == "0" {
@@ -333,12 +338,18 @@ func applyCalendarToEvent(event *ical.Event, ad *wbxml.Element, loc *time.Locati
 		} else {
 			event.Props.SetText(ical.PropTransparency, "OPAQUE")
 		}
+	} else if shouldClear(wbxml.TagCalendarBusyStatus, supported) {
+		event.Props.Del(ical.PropTransparency)
 	}
 	if e := ad.Child(wbxml.TagCalendarSensitivity); e != nil {
 		event.Props.SetText(ical.PropClass, classFromSensitivity(e.Str()))
+	} else if shouldClear(wbxml.TagCalendarSensitivity, supported) {
+		event.Props.Del(ical.PropClass)
 	}
 	if b := ad.Child(wbxml.TagAirSyncBaseBody); b != nil {
 		setOrDel(event, ical.PropDescription, sanitizeText(b.ChildText(wbxml.TagAirSyncBaseData)))
+	} else if shouldClear(wbxml.TagAirSyncBaseBody, supported) {
+		event.Props.Del(ical.PropDescription)
 	}
 	if c := ad.Child(wbxml.TagCalendarCategories); c != nil {
 		var cats []string
@@ -348,9 +359,13 @@ func applyCalendarToEvent(event *ical.Event, ad *wbxml.Element, loc *time.Locati
 			}
 		}
 		setOrDel(event, ical.PropCategories, strings.Join(cats, ","))
+	} else if shouldClear(wbxml.TagCalendarCategories, supported) {
+		event.Props.Del(ical.PropCategories)
 	}
 	if e := ad.Child(wbxml.TagCalendarReminder); e != nil {
 		setReminder(event, e.Str())
+	} else if shouldClear(wbxml.TagCalendarReminder, supported) {
+		removeReminder(event)
 	}
 	if e := ad.Child(wbxml.TagCalendarOrganizerEmail); e != nil {
 		setOrganizer(event, e.Str(), ad.ChildText(wbxml.TagCalendarOrganizerName))
@@ -887,10 +902,23 @@ func icalText(event *ical.Event, name string) string {
 	return ""
 }
 
-func setICalText(event *ical.Event, prop string, ad *wbxml.Element, tag wbxml.Tag) {
+func setICalText(event *ical.Event, prop string, ad *wbxml.Element, tag wbxml.Tag, supported map[string]bool) {
 	if e := ad.Child(tag); e != nil {
 		setOrDel(event, prop, e.Str())
+	} else if shouldClear(tag, supported) {
+		event.Props.Del(prop)
 	}
+}
+
+// removeReminder removes any VALARM components from the event.
+func removeReminder(event *ical.Event) {
+	kept := event.Children[:0:0]
+	for _, c := range event.Children {
+		if c.Name != ical.CompAlarm {
+			kept = append(kept, c)
+		}
+	}
+	event.Children = kept
 }
 
 func setOrDel(event *ical.Event, prop, value string) {

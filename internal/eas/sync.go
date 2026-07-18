@@ -16,14 +16,15 @@ import (
 
 // Sync status values ([MS-ASCMD] 2.2.3.177.17).
 const (
-	syncStatusSuccess    = 1
-	syncStatusInvalidKey = 3
-	syncStatusProtocol   = 4
-	syncStatusServer     = 5
-	syncStatusConversion = 6  // Item scope: client sent a malformed/invalid item (non-transient)
-	syncStatusObjectGone = 8  // Item scope: referenced object not found on the server
-	syncStatusOutOfSpace = 9  // Item scope: mailbox/account out of disk space
-	syncStatusHierarchy  = 12 // folder hierarchy out of date → client re-FolderSyncs
+	syncStatusSuccess        = 1
+	syncStatusInvalidKey     = 3
+	syncStatusProtocol       = 4
+	syncStatusServer         = 5
+	syncStatusConversion     = 6  // Item scope: client sent a malformed/invalid item (non-transient)
+	syncStatusObjectGone     = 8  // Item scope: referenced object not found on the server
+	syncStatusOutOfSpace     = 9  // Item scope: mailbox/account out of disk space
+	syncStatusHierarchy      = 12 // folder hierarchy out of date → client re-FolderSyncs
+	syncStatusHeartbeatRange = 14 // HeartbeatInterval/Wait out of server-configured bounds
 )
 
 // Windowing.
@@ -35,15 +36,62 @@ const (
 // handleSync implements the Sync command read path ([MS-ASCMD] 2.2.1.21):
 // initial priming, then per-collection Add/Change/Delete computed by diffing
 // current IMAP state against the stored per-item state.
+//
+// When the body is absent or the root carries a <Partial/> tag (or has no
+// <Collections> child), the server reuses all previously-stored sync states
+// ("partial / empty sync") per [MS-ASCMD] 2.2.1.21 rather than returning a
+// protocol error — Android heartbeat-sync relies on this.
 func (s *Server) handleSync(ctx context.Context, req *Request) (*wbxml.Element, error) {
 	root := req.Root
-	if root == nil || root.Tag != wbxml.TagAirSyncSync {
+
+	// Malformed (non-nil root with the wrong tag) is still a protocol error.
+	if root != nil && root.Tag != wbxml.TagAirSyncSync {
 		return syncGlobalStatus(syncStatusProtocol), nil
 	}
+
+	// Partial / empty-body sync: nil body OR <Partial/> present ([MS-ASCMD] 2.2.1.21).
+	// A non-nil root that carries the right tag but lacks <Collections> is still a
+	// protocol error — only an absent body or an explicit <Partial/> flag triggers
+	// the stored-state replay path.
+	if root == nil || root.Child(wbxml.TagAirSyncPartial) != nil {
+		return s.handlePartialSync(ctx, req)
+	}
+
 	collsReq := root.Child(wbxml.TagAirSyncCollections)
 	if collsReq == nil {
 		return syncGlobalStatus(syncStatusProtocol), nil
 	}
+
+	// Long-poll Sync: <HeartbeatInterval> (seconds) or <Wait> (minutes) asks the
+	// server to hold the connection until a change is detected or the timer fires
+	// ([MS-ASCMD] §2.2.3.82 / §2.2.3.163). HeartbeatInterval takes precedence when
+	// both are present. Out-of-range returns Status 14 with the adjusted bound.
+	var heartbeat time.Duration
+	if hi := root.ChildText(wbxml.TagAirSyncHeartbeatInterval); hi != "" {
+		secs, _ := strconv.Atoi(hi)
+		if secs <= 0 {
+			return syncGlobalStatus(syncStatusProtocol), nil
+		}
+		heartbeat = time.Duration(secs) * time.Second
+	} else if w := root.ChildText(wbxml.TagAirSyncWait); w != "" {
+		mins, _ := strconv.Atoi(w)
+		if mins <= 0 {
+			return syncGlobalStatus(syncStatusProtocol), nil
+		}
+		heartbeat = time.Duration(mins) * time.Minute
+	}
+	if heartbeat > 0 {
+		minHB := s.cfg.Ping.MinHeartbeat.Std()
+		maxHB := s.cfg.Ping.MaxHeartbeat.Std()
+		if heartbeat < minHB {
+			return syncHeartbeatError(minHB), nil
+		}
+		if heartbeat > maxHB {
+			return syncHeartbeatError(maxHB), nil
+		}
+		return s.handleSyncWithHeartbeat(ctx, req, collsReq, heartbeat)
+	}
+
 	respColls := wbxml.Node(wbxml.TagAirSyncCollections)
 	for _, c := range collsReq.ChildrenWith(wbxml.TagAirSyncCollection) {
 		coll, err := s.syncCollection(ctx, req, c)
@@ -58,6 +106,182 @@ func (s *Server) handleSync(ctx context.Context, req *Request) (*wbxml.Element, 
 	return wbxml.Node(wbxml.TagAirSyncSync, respColls), nil
 }
 
+// handlePartialSync serves a Sync with no body, a <Partial/> flag, or no
+// <Collections> element. It reloads all active (non-zero SyncKey) collections
+// and runs a server-push sync on each, without applying any client commands
+// ([MS-ASCMD] 2.2.1.21: "the server SHOULD reuse the stored synchronization
+// state").
+func (s *Server) handlePartialSync(ctx context.Context, req *Request) (*wbxml.Element, error) {
+	colls, err := s.store.ListCollections(req.Account.Ref)
+	if err != nil {
+		req.Log.Error("sync: partial sync — listing collections failed", "err", err)
+		return syncGlobalStatus(syncStatusServer), nil
+	}
+
+	respColls := wbxml.Node(wbxml.TagAirSyncCollections)
+	for _, coll := range colls {
+		if coll.SyncKey == "" || coll.SyncKey == "0" {
+			continue // un-primed collections have nothing to push
+		}
+		// Synthesise a minimal <Collection> element carrying the stored key and
+		// CollectionId. parseBodyPref / parseWindowSize / parseGetChanges all
+		// return safe defaults when the optional children are absent.
+		synth := wbxml.Node(wbxml.TagAirSyncCollection,
+			wbxml.Text(wbxml.TagAirSyncSyncKey, coll.SyncKey),
+			wbxml.Text(wbxml.TagAirSyncCollectionId, coll.CollectionID),
+			wbxml.Text(wbxml.TagAirSyncGetChanges, "1"),
+		)
+		resp, cerr := s.syncCollection(ctx, req, synth)
+		if cerr != nil {
+			return nil, cerr // auth rejection bubbles up as 401
+		}
+		respColls.Append(resp)
+	}
+	return wbxml.Node(wbxml.TagAirSyncSync, respColls), nil
+}
+
+// handleSyncWithHeartbeat implements the long-poll Sync variant ([MS-ASCMD]
+// §2.2.3.82 / §2.2.3.163). Phase 1 runs a fast pass through all collections;
+// if any show changes (server Commands or client-command Responses), the result
+// is returned immediately. Otherwise the server holds the connection for up to
+// heartbeat, watches for IMAP IDLE notifications, then runs a second pass over
+// only the collections that signalled a change.
+func (s *Server) handleSyncWithHeartbeat(ctx context.Context, req *Request, collsEl *wbxml.Element, heartbeat time.Duration) (*wbxml.Element, error) {
+	type entry struct {
+		id   string
+		elem *wbxml.Element // original client Collection element
+		resp *wbxml.Element // fast-pass response
+	}
+
+	var reqColls []*wbxml.Element
+	if collsEl != nil {
+		reqColls = collsEl.ChildrenWith(wbxml.TagAirSyncCollection)
+	}
+	entries := make([]entry, 0, len(reqColls))
+
+	// Phase 1: fast pass — apply client commands and check for server changes.
+	for _, c := range reqColls {
+		resp, err := s.syncCollection(ctx, req, c)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry{
+			id:   c.ChildText(wbxml.TagAirSyncCollectionId),
+			elem: c,
+			resp: resp,
+		})
+	}
+
+	// Return immediately if any collection already has server or client changes.
+	for _, e := range entries {
+		if syncCollHasChanges(e.resp) {
+			resps := make([]*wbxml.Element, len(entries))
+			for i, en := range entries {
+				resps[i] = en.resp
+			}
+			return syncBuildResponse(resps), nil
+		}
+	}
+
+	// Subscribe to IMAP IDLE for email/notes collections. DAV-backed classes
+	// (calendar/contacts/tasks) don't support IMAP notifications.
+	var mailboxes []string
+	collByMailbox := make(map[string]string)
+	for _, e := range entries {
+		cl := s.collectionClass(req.Account.Ref, e.id)
+		if cl == classContacts || cl == classCalendar || cl == classTasks {
+			continue
+		}
+		if mb, ok := s.mailboxForCollection(req.Account.Ref, e.id); ok {
+			mailboxes = append(mailboxes, mb)
+			collByMailbox[mb] = e.id
+		}
+	}
+
+	notes := req.Account.Subscribe(mailboxes)
+
+	var changedMailboxes []string
+	if already := s.pingCheckModSeq(ctx, req, mailboxes, collByMailbox); len(already) > 0 {
+		req.Log.Debug("sync: long-poll — changes already present at subscribe time", "mailboxes", already)
+		changedMailboxes = already
+	} else {
+		req.Log.Debug("sync: long-poll wait", "collections", len(entries), "heartbeat", heartbeat)
+		changedMailboxes = pingWait(ctx, notes, mailboxes, heartbeat)
+	}
+
+	if len(changedMailboxes) == 0 {
+		// Heartbeat expired or client disconnected — return empty fast-pass responses.
+		resps := make([]*wbxml.Element, len(entries))
+		for i, e := range entries {
+			resps[i] = e.resp
+		}
+		return syncBuildResponse(resps), nil
+	}
+	req.Log.Debug("sync: long-poll changes detected", "mailboxes", changedMailboxes)
+
+	// Phase 3: re-run syncCollection for changed collections using synthetic
+	// elements (GetChanges only; client commands were already applied in phase 1).
+	changedIDs := make(map[string]bool, len(changedMailboxes))
+	for _, mb := range changedMailboxes {
+		if cid, ok := collByMailbox[mb]; ok {
+			changedIDs[cid] = true
+		}
+	}
+
+	respColls := wbxml.Node(wbxml.TagAirSyncCollections)
+	for _, e := range entries {
+		if !changedIDs[e.id] {
+			respColls.Append(e.resp)
+			continue
+		}
+		synth := wbxml.Node(wbxml.TagAirSyncCollection,
+			wbxml.Text(wbxml.TagAirSyncSyncKey, e.elem.ChildText(wbxml.TagAirSyncSyncKey)),
+			wbxml.Text(wbxml.TagAirSyncCollectionId, e.id),
+			wbxml.Text(wbxml.TagAirSyncGetChanges, "1"),
+		)
+		resp, err := s.syncCollection(ctx, req, synth)
+		if err != nil {
+			return nil, err
+		}
+		respColls.Append(resp)
+	}
+	return wbxml.Node(wbxml.TagAirSyncSync, respColls), nil
+}
+
+// syncCollHasChanges reports whether a collection response carries server
+// Commands or client-command Responses that warrant an immediate return.
+func syncCollHasChanges(coll *wbxml.Element) bool {
+	if coll == nil {
+		return false
+	}
+	if c := coll.Child(wbxml.TagAirSyncCommands); c != nil && len(c.Children) > 0 {
+		return true
+	}
+	if r := coll.Child(wbxml.TagAirSyncResponses); r != nil && len(r.Children) > 0 {
+		return true
+	}
+	return false
+}
+
+// syncBuildResponse assembles the outer <Sync><Collections>…</Collections></Sync>
+// element from the per-collection responses already computed.
+func syncBuildResponse(resps []*wbxml.Element) *wbxml.Element {
+	respColls := wbxml.Node(wbxml.TagAirSyncCollections)
+	for _, r := range resps {
+		respColls.Append(r)
+	}
+	return wbxml.Node(wbxml.TagAirSyncSync, respColls)
+}
+
+// syncHeartbeatError returns the Status 14 response for an out-of-bounds
+// HeartbeatInterval, with the corrected bound in seconds ([MS-ASCMD] 2.2.3.82).
+func syncHeartbeatError(bound time.Duration) *wbxml.Element {
+	return wbxml.Node(wbxml.TagAirSyncSync,
+		wbxml.Text(wbxml.TagAirSyncStatus, strconv.Itoa(syncStatusHeartbeatRange)),
+		wbxml.Text(wbxml.TagAirSyncHeartbeatInterval, strconv.Itoa(int(bound.Seconds()))),
+	)
+}
+
 // syncCollection processes one <Collection>. It returns a non-nil error ONLY for
 // a backend authentication rejection, which must abort the request as HTTP 401
 // so the device re-authenticates; all other failures (invalid key, transient
@@ -69,6 +293,13 @@ func (s *Server) syncCollection(ctx context.Context, req *Request, c *wbxml.Elem
 	// Apple clients don't request a <Preview>; for them the truncated Type-1/2 list
 	// body is scrubbed to clean text so the message list is readable.
 	pref.scrubBody = isAppleDevice(req.Wire.DeviceType)
+	// MIMESupport=2 means the client wants full MIME for all items ([MS-ASCMD]
+	// 2.2.3.117). Override the body type so email.go returns type-4 (MIME) bodies.
+	if opts := c.Child(wbxml.TagAirSyncOptions); opts != nil {
+		if opts.ChildText(wbxml.TagAirSyncMIMESupport) == "2" {
+			pref.typ = bodyTypeMIME
+		}
+	}
 	window := parseWindowSize(c)
 	filterDays := parseFilterType(c)
 
@@ -158,6 +389,27 @@ func (s *Server) syncCollection(ctx context.Context, req *Request, c *wbxml.Elem
 				return nil, err
 			}
 			req.Log.Error("sync: compute changes failed", "collection", collID, "err", err)
+			// If the client's write commands were applied (writes landed on IMAP) but
+			// reading server changes failed, acknowledge the writes anyway by advancing
+			// the sync key and returning an empty success (no server Commands). The
+			// device's next Ping→Sync cycle will deliver the deferred server changes.
+			//
+			// Without this, a persistent read failure (bad IMAP FETCH response, slow
+			// connection, email that triggers a server-side error) holds the sync key
+			// hostage: the device retries indefinitely, re-applies the same idempotent
+			// writes, and eventually gives up — leaving the user convinced their
+			// read/delete/move never landed, even though it did.
+			if clientProcessed {
+				newKey := incKey(stored.SyncKey)
+				committed := stored
+				committed.CollectionID, committed.Mailbox, committed.SyncKey = collID, mailbox, newKey
+				_ = s.store.CommitSync(req.Account.Ref, committed, nil, nil)
+				resp := collResponseFull(collID, newKey, responses, nil, false)
+				s.cacheSyncResponse(req.Account.Ref, collID, syncKey, resp)
+				req.Log.Debug("sync: acknowledged writes despite read failure", "collection", collID,
+					"old_key", stored.SyncKey, "new_key", newKey)
+				return resp, nil
+			}
 			return collStatus(collID, stored.SyncKey, syncStatusServer), nil
 		}
 	}
@@ -316,6 +568,7 @@ func (s *Server) computeChanges(ctx context.Context, req *Request, stored store.
 		if ferr != nil {
 			return nil, false, stored, nil, nil, ferr
 		}
+		s.learnReceivedContacts(req, emails)
 		for _, uid := range plan.adds {
 			em, ok := emails[uid]
 			if !ok {
@@ -744,6 +997,28 @@ func parseWindowSize(c *wbxml.Element) int {
 
 func serverID(collID string, uid goimap.UID) string {
 	return collID + ":" + strconv.FormatUint(uint64(uid), 10)
+}
+
+// learnReceivedContacts upserts the From address of each newly-synced email
+// into the learned contact store. This is lower-priority than names from sent
+// mail (ContactSourceSent), so it only fills gaps.
+func (s *Server) learnReceivedContacts(req *Request, emails map[goimap.UID]fetchedEmail) {
+	account := req.Account.Ref.Account
+	for _, em := range emails {
+		if em.envelope == nil {
+			continue
+		}
+		for _, addr := range em.envelope.From {
+			if addr.Mailbox == "" || addr.Host == "" {
+				continue
+			}
+			_ = s.store.UpsertContact(account, store.Contact{
+				Email:       addr.Mailbox + "@" + addr.Host,
+				DisplayName: addr.Name,
+				Source:      store.ContactSourceReceived,
+			})
+		}
+	}
 }
 
 func hasFlag(flags []goimap.Flag, want goimap.Flag) bool {

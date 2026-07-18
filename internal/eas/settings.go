@@ -36,6 +36,14 @@ func (s *Server) handleSettings(_ context.Context, req *Request) (*wbxml.Element
 			resp.Append(s.userInformationResponse(req))
 		case wbxml.TagSettingsOof:
 			resp.Append(oofResponse(child))
+		case wbxml.TagSettingsDevicePassword:
+			// DevicePassword has no IMAP backing; soft-ack with Status 1 (no-op
+			// success) rather than Status 2 (protocol error) to avoid clients
+			// treating it as a hard failure — Z-Push does the same.
+			resp.Append(wbxml.Node(wbxml.TagSettingsDevicePassword,
+				wbxml.Node(wbxml.TagSettingsSet,
+					wbxml.Text(wbxml.TagSettingsStatus, strconv.Itoa(settingsStatusSuccess)),
+				)))
 		default:
 			// An operation this bridge doesn't implement (e.g. DevicePassword,
 			// RightsManagementInformation) is reported per-operation as a protocol

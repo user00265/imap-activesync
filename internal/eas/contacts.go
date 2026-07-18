@@ -74,23 +74,44 @@ func renderContactData(data []byte) *wbxml.Element {
 func encodeContact(ad *wbxml.Element) ([]byte, error) {
 	card := vcard.Card{}
 	card.SetValue(vcard.FieldVersion, "3.0")
-	applyContactToCard(card, ad)
+	applyContactToCard(card, ad, nil)
 	ensureFormattedName(card)
 	return encodeVCard(card)
 }
 
 // mergeContact overlays an EAS Contacts ApplicationData onto an existing vCard
-// (Sync Change). Only fields present in the ApplicationData are touched; omitted
-// fields are ghosted ([MS-ASCMD] 2.2.3.179 Supported) and retain their stored value, as do
-// any vCard properties this bridge does not map.
-func mergeContact(existing []byte, ad *wbxml.Element) ([]byte, error) {
+// (Sync Change). Fields in `supported` that are absent from `ad` are ghosted;
+// absent fields NOT in `supported` (when supported is non-empty) are cleared
+// ([MS-ASCMD] 2.2.3.182). When supported is empty, all absent fields are ghosted.
+func mergeContact(existing []byte, ad *wbxml.Element, supported []string) ([]byte, error) {
 	card, err := vcard.NewDecoder(bytes.NewReader(existing)).Decode()
 	if err != nil {
 		return nil, err
 	}
-	applyContactToCard(card, ad)
+	applyContactToCard(card, ad, makeSupportedSet(supported))
 	ensureFormattedName(card)
 	return encodeVCard(card)
+}
+
+// makeSupportedSet builds a lookup set from a list of EAS field tag names
+// returned by parseSupportedFields. Returns nil when fields is empty so
+// shouldClear / len(nil)==0 checks produce the correct "ghost everything" default.
+func makeSupportedSet(fields []string) map[string]bool {
+	if len(fields) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		m[f] = true
+	}
+	return m
+}
+
+// shouldClear reports whether an absent EAS field should be cleared (not ghosted)
+// based on the device's <Supported> declaration ([MS-ASCMD] 2.2.3.182).
+// When supported is nil/empty all absent fields are ghosted (the safe default).
+func shouldClear(tag wbxml.Tag, supported map[string]bool) bool {
+	return len(supported) > 0 && !supported[tag.Name()]
 }
 
 func encodeVCard(card vcard.Card) ([]byte, error) {
@@ -117,8 +138,9 @@ func ensureFormattedName(card vcard.Card) {
 
 // applyContactToCard writes the present EAS contact fields onto card, leaving
 // omitted (ghosted) fields untouched. A present-but-empty field clears its
-// mapped vCard property.
-func applyContactToCard(card vcard.Card, ad *wbxml.Element) {
+// mapped vCard property. When supported is non-nil, absent fields NOT listed
+// in supported are cleared instead of ghosted ([MS-ASCMD] 2.2.3.182).
+func applyContactToCard(card vcard.Card, ad *wbxml.Element, supported map[string]bool) {
 	n := card.Name()
 	if n == nil {
 		n = &vcard.Name{}
@@ -127,6 +149,9 @@ func applyContactToCard(card vcard.Card, ad *wbxml.Element) {
 	setName := func(tag wbxml.Tag, dst *string) {
 		if e := ad.Child(tag); e != nil {
 			*dst = e.Str()
+			nameTouched = true
+		} else if shouldClear(tag, supported) {
+			*dst = ""
 			nameTouched = true
 		}
 	}
@@ -139,35 +164,44 @@ func applyContactToCard(card vcard.Card, ad *wbxml.Element) {
 		card.SetName(n)
 	}
 
-	setField(card, vcard.FieldFormattedName, ad, wbxml.TagContactsFileAs)
-	setField(card, vcard.FieldTitle, ad, wbxml.TagContactsJobTitle)
-	setField(card, vcard.FieldURL, ad, wbxml.TagContactsWebPage)
-	setField(card, vcard.FieldNickname, ad, wbxml.TagContacts2NickName)
-	setField(card, vcard.FieldIMPP, ad, wbxml.TagContacts2IMAddress)
+	setField(card, vcard.FieldFormattedName, ad, wbxml.TagContactsFileAs, supported)
+	setField(card, vcard.FieldTitle, ad, wbxml.TagContactsJobTitle, supported)
+	setField(card, vcard.FieldURL, ad, wbxml.TagContactsWebPage, supported)
+	setField(card, vcard.FieldNickname, ad, wbxml.TagContacts2NickName, supported)
+	setField(card, vcard.FieldIMPP, ad, wbxml.TagContacts2IMAddress, supported)
 	if e := ad.Child(wbxml.TagContactsAnniversary); e != nil {
 		card.SetValue(vcard.FieldAnniversary, vcardBirthday(e.Str()))
+	} else if shouldClear(wbxml.TagContactsAnniversary, supported) {
+		delete(card, vcard.FieldAnniversary)
 	}
 
-	setEmails(card, ad)
-	setPhone(card, vcard.TypeWork, ad, wbxml.TagContactsBusinessPhoneNumber)
-	setPhone(card, vcard.TypeHome, ad, wbxml.TagContactsHomePhoneNumber)
-	setPhone(card, vcard.TypeCell, ad, wbxml.TagContactsMobilePhoneNumber)
-	setAddress(card, vcard.TypeWork, ad, businessAddrTags)
-	setAddress(card, vcard.TypeHome, ad, homeAddrTags)
-	setOrganization(card, ad)
+	setEmails(card, ad, supported)
+	setPhone(card, vcard.TypeWork, ad, wbxml.TagContactsBusinessPhoneNumber, supported)
+	setPhone(card, vcard.TypeHome, ad, wbxml.TagContactsHomePhoneNumber, supported)
+	setPhone(card, vcard.TypeCell, ad, wbxml.TagContactsMobilePhoneNumber, supported)
+	setAddress(card, vcard.TypeWork, ad, businessAddrTags, supported)
+	setAddress(card, vcard.TypeHome, ad, homeAddrTags, supported)
+	setOrganization(card, ad, supported)
 
 	if e := ad.Child(wbxml.TagContactsBirthday); e != nil {
 		card.SetValue(vcard.FieldBirthday, vcardBirthday(e.Str()))
+	} else if shouldClear(wbxml.TagContactsBirthday, supported) {
+		delete(card, vcard.FieldBirthday)
 	}
 	if b := ad.Child(wbxml.TagAirSyncBaseBody); b != nil {
 		card.SetValue(vcard.FieldNote, sanitizeText(b.ChildText(wbxml.TagAirSyncBaseData)))
+	} else if shouldClear(wbxml.TagAirSyncBaseBody, supported) {
+		delete(card, vcard.FieldNote)
 	}
 }
 
-// setField sets a single-valued vCard property from a present EAS field.
-func setField(card vcard.Card, field string, ad *wbxml.Element, tag wbxml.Tag) {
+// setField sets or clears a single-valued vCard property from an EAS field.
+// When the tag is absent and shouldClear returns true, the property is deleted.
+func setField(card vcard.Card, field string, ad *wbxml.Element, tag wbxml.Tag, supported map[string]bool) {
 	if e := ad.Child(tag); e != nil {
 		card.SetValue(field, e.Str())
+	} else if shouldClear(tag, supported) {
+		delete(card, field)
 	}
 }
 
@@ -206,7 +240,7 @@ func emailsBySlot(card vcard.Card) map[int]string {
 	return out
 }
 
-func setEmails(card vcard.Card, ad *wbxml.Element) {
+func setEmails(card vcard.Card, ad *wbxml.Element, supported map[string]bool) {
 	tags := []wbxml.Tag{
 		wbxml.TagContactsEmail1Address,
 		wbxml.TagContactsEmail2Address,
@@ -220,6 +254,19 @@ func setEmails(card vcard.Card, ad *wbxml.Element) {
 		}
 	}
 	if !present {
+		// Clear all email addresses when every slot is non-Supported and absent.
+		if len(supported) > 0 {
+			allClear := true
+			for _, t := range tags {
+				if !shouldClear(t, supported) {
+					allClear = false
+					break
+				}
+			}
+			if allClear {
+				delete(card, vcard.FieldEmail)
+			}
+		}
 		return
 	}
 	// Overlay the sent slots onto the existing per-slot emails (ghosting the rest),
@@ -246,9 +293,18 @@ func setEmails(card vcard.Card, ad *wbxml.Element) {
 
 // setPhone updates the first TEL of the given type in place (or appends/removes
 // one), leaving phones of other types untouched.
-func setPhone(card vcard.Card, typ string, ad *wbxml.Element, tag wbxml.Tag) {
+func setPhone(card vcard.Card, typ string, ad *wbxml.Element, tag wbxml.Tag, supported map[string]bool) {
 	e := ad.Child(tag)
 	if e == nil {
+		if shouldClear(tag, supported) {
+			var kept []*vcard.Field
+			for _, f := range card[vcard.FieldTelephone] {
+				if !contains(lowerAll(f.Params[vcard.ParamType]), typ) {
+					kept = append(kept, f)
+				}
+			}
+			card[vcard.FieldTelephone] = kept
+		}
 		return
 	}
 	val := e.Str()
@@ -270,11 +326,14 @@ func setPhone(card vcard.Card, typ string, ad *wbxml.Element, tag wbxml.Tag) {
 }
 
 // setOrganization composes ORG from the CompanyName;Department pair, preserving
-// whichever half the client did not send.
-func setOrganization(card vcard.Card, ad *wbxml.Element) {
+// whichever half the client did not send (unless it should be cleared).
+func setOrganization(card vcard.Card, ad *wbxml.Element, supported map[string]bool) {
 	company := ad.Child(wbxml.TagContactsCompanyName)
 	dept := ad.Child(wbxml.TagContactsDepartment)
 	if company == nil && dept == nil {
+		if shouldClear(wbxml.TagContactsCompanyName, supported) && shouldClear(wbxml.TagContactsDepartment, supported) {
+			delete(card, vcard.FieldOrganization)
+		}
 		return
 	}
 	parts := strings.Split(card.Value(vcard.FieldOrganization), ";")
@@ -283,9 +342,13 @@ func setOrganization(card vcard.Card, ad *wbxml.Element) {
 	}
 	if company != nil {
 		parts[0] = company.Str()
+	} else if shouldClear(wbxml.TagContactsCompanyName, supported) {
+		parts[0] = ""
 	}
 	if dept != nil {
 		parts[1] = dept.Str()
+	} else if shouldClear(wbxml.TagContactsDepartment, supported) {
+		parts[1] = ""
 	}
 	org := strings.TrimRight(strings.Join(parts[:2], ";"), ";")
 	if org == "" {
@@ -346,10 +409,23 @@ func renderAddress(ad *wbxml.Element, addr *vcard.Address, tags addrTags) {
 
 // setAddress overlays the present EAS address components onto the card's ADR of
 // the given type (creating one if absent), preserving addresses of other types.
-func setAddress(card vcard.Card, typ string, ad *wbxml.Element, tags addrTags) {
+// When all components are absent and all should be cleared, the address is removed.
+func setAddress(card vcard.Card, typ string, ad *wbxml.Element, tags addrTags, supported map[string]bool) {
 	if ad.Child(tags.street) == nil && ad.Child(tags.city) == nil && ad.Child(tags.state) == nil &&
 		ad.Child(tags.postal) == nil && ad.Child(tags.country) == nil {
-		return // nothing sent for this address → ghost it
+		if shouldClear(tags.street, supported) && shouldClear(tags.city, supported) &&
+			shouldClear(tags.state, supported) && shouldClear(tags.postal, supported) &&
+			shouldClear(tags.country, supported) {
+			// Remove all addresses of this type.
+			allAddrs := card.Addresses()
+			delete(card, vcard.FieldAddress)
+			for _, a := range allAddrs {
+				if !contains(lowerAll(a.Params[vcard.ParamType]), typ) {
+					card.AddAddress(a)
+				}
+			}
+		}
+		return // nothing sent for this address → ghost it (or clear handled above)
 	}
 	addrs := card.Addresses()
 	var target *vcard.Address
