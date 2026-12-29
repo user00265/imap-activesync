@@ -7,13 +7,13 @@
 # the minimal DHI "static" (distroless, nonroot) image — no libc, no shell.
 #
 #   docker build \
-#     --build-arg GO_IMAGE=<your-namespace>/dhi-golang:1.26 \
+#     --build-arg GO_IMAGE=<your-namespace>/dhi-golang:1.27 \
 #     --build-arg RUNTIME_IMAGE=<your-namespace>/dhi-static:nonroot \
 #     -t imap-activesync .
 #
 # The defaults below are the public distroless equivalents so the image builds
 # out of the box; override both args with your DHI references for production.
-ARG GO_IMAGE=golang:1.26
+ARG GO_IMAGE=golang:1.27
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot
 
 # --- build -----------------------------------------------------------------
