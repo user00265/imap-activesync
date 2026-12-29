@@ -12,7 +12,7 @@
     "before 6am on Monday"
   ],
   "minimumReleaseAge": "3 days",
-  "prHourlyLimit": 4,
+  "prHourlyLimit": 0,
   "prConcurrentLimit": 10,
   "ignorePaths": [
     "third_party/**"
