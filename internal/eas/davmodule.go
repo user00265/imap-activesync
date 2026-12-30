@@ -226,7 +226,7 @@ func (s *Server) syncDav(
 	}
 
 	stored, has, err := s.store.GetCollection(ref, collID)
-	if err != nil || !has || syncKey != stored.SyncKey {
+	if err != nil || !has || (stored.Mailbox != "" && stored.Mailbox != davPath) || syncKey != stored.SyncKey {
 		return collStatus(collID, "0", syncStatusInvalidKey)
 	}
 

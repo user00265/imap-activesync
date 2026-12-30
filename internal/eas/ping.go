@@ -222,6 +222,7 @@ func (s *Server) pingCheckModSeq(ctx context.Context, req *Request, mailboxes []
 		storedMSEQ uint64
 	}
 	var toCheck []entry
+	var changed []string
 	for _, mb := range mailboxes {
 		cid, ok := collByMailbox[mb]
 		if !ok {
@@ -231,13 +232,18 @@ func (s *Server) pingCheckModSeq(ctx context.Context, req *Request, mailboxes []
 		if err != nil || !ok || stored.HighestModSeq == 0 {
 			continue // no CONDSTORE cursor established yet — skip
 		}
+		if stored.ModSeqCursorUID > 0 {
+			// A previous incremental Sync split a tied MODSEQ across pages; more
+			// items are already known to be pending at stored.HighestModSeq.
+			changed = append(changed, mb)
+			continue
+		}
 		toCheck = append(toCheck, entry{mailbox: mb, storedMSEQ: stored.HighestModSeq})
 	}
 	if len(toCheck) == 0 {
-		return nil
+		return changed
 	}
 
-	var changed []string
 	_ = req.Account.Do(ctx, func(ctx context.Context, cl *imapclient.Client) error {
 		for _, e := range toCheck {
 			data, err := cl.Status(e.mailbox, &goimap.StatusOptions{HighestModSeq: true}).Wait()

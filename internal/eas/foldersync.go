@@ -80,11 +80,17 @@ func (s *Server) handleFolderSync(ctx context.Context, req *Request) (*wbxml.Ele
 
 	switch {
 	case reqKey == "0":
-		folders := assignIDs(infos, nil)
+		// Preserve existing ServerIDs by mailbox even on a SyncKey 0 reset so
+		// already-synced folders do not shift IDs onto other mailboxes, and keep
+		// NextID strictly monotonic so deleted IDs are never recycled.
+		folders, nextID := assignIDs(infos, stored)
 		const newKey = "1"
-		if err := s.store.PutFolderHierarchy(req.Account.Ref, store.FolderHierarchy{SyncKey: newKey, Folders: folders}); err != nil {
+		if err := s.store.PutFolderHierarchy(req.Account.Ref, store.FolderHierarchy{SyncKey: newKey, NextID: nextID, Folders: folders}); err != nil {
 			req.Log.Error("foldersync: persisting hierarchy failed", "key", newKey, "err", err)
 			return folderSyncStatus(fsStatusServer), nil
+		}
+		if hasStored {
+			s.purgeRemovedFolders(req.Account.Ref, stored.Folders, folders)
 		}
 		// [MS-ASHTTP] §3.2.5.1: re-send version/command headers on SyncKey 0 so
 		// the device learns the server's capabilities after a post-reset re-prime.
@@ -99,16 +105,17 @@ func (s *Server) handleFolderSync(ctx context.Context, req *Request) (*wbxml.Ele
 		return folderSyncStatus(fsStatusInvalidKey), nil
 
 	default:
-		folders := assignIDs(infos, stored.Folders)
+		folders, nextID := assignIDs(infos, stored)
 		adds, updates, deletes := diffFolders(stored.Folders, folders)
 		if len(adds)+len(updates)+len(deletes) == 0 {
 			return folderSyncResponse(stored.SyncKey, nil, nil, nil), nil
 		}
 		newKey := incKey(stored.SyncKey)
-		if err := s.store.PutFolderHierarchy(req.Account.Ref, store.FolderHierarchy{SyncKey: newKey, Folders: folders}); err != nil {
+		if err := s.store.PutFolderHierarchy(req.Account.Ref, store.FolderHierarchy{SyncKey: newKey, NextID: nextID, Folders: folders}); err != nil {
 			req.Log.Error("foldersync: persisting hierarchy delta failed", "key", newKey, "err", err)
 			return folderSyncStatus(fsStatusServer), nil
 		}
+		s.purgeRemovedFolders(req.Account.Ref, stored.Folders, folders)
 		return folderSyncResponse(newKey, adds, updates, deletes), nil
 	}
 }
@@ -276,12 +283,13 @@ func hasAttr(attrs []goimap.MailboxAttr, want goimap.MailboxAttr) bool {
 	return false
 }
 
-// assignIDs gives each folder a stable ServerId (reusing prior IDs by mailbox)
-// and resolves ParentId from the mailbox hierarchy.
-func assignIDs(infos []folderInfo, prev []store.Folder) []store.Folder {
+// assignIDs gives each folder a stable ServerId (reusing prior IDs by mailbox),
+// allocates strictly monotonic IDs for new folders (never reusing a deleted
+// folder's ID), and resolves ParentId from the mailbox hierarchy.
+func assignIDs(infos []folderInfo, prev store.FolderHierarchy) ([]store.Folder, int) {
 	idByMailbox := make(map[string]string, len(infos))
-	maxID := 0
-	for _, f := range prev {
+	maxID := prev.NextID
+	for _, f := range prev.Folders {
 		idByMailbox[f.Mailbox] = f.ServerID
 		if n, err := strconv.Atoi(f.ServerID); err == nil && n > maxID {
 			maxID = n
@@ -312,7 +320,25 @@ func assignIDs(infos []folderInfo, prev []store.Folder) []store.Folder {
 		}
 		out[i].ParentID = parent
 	}
-	return out
+	return out, maxID
+}
+
+// purgeRemovedFolders clears persisted collection state, items, sync response
+// caches, and ping loop counters for any ServerID present in prev but absent
+// from cur.
+func (s *Server) purgeRemovedFolders(ref store.AccountRef, prev, cur []store.Folder) {
+	live := make(map[string]struct{}, len(cur))
+	for _, f := range cur {
+		live[f.ServerID] = struct{}{}
+	}
+	for _, f := range prev {
+		if _, ok := live[f.ServerID]; ok {
+			continue
+		}
+		_ = s.store.DeleteCollection(ref, f.ServerID)
+		s.clearSyncCache(ref, f.ServerID)
+		s.resetPingLoop(ref, f.ServerID)
+	}
 }
 
 // diffFolders computes Add/Update/Delete sets between the previous and current

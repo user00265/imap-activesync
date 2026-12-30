@@ -67,6 +67,7 @@ var SupportedCommands = []string{
 	"SmartForward",
 	"SmartReply",
 	"MoveItems",
+	"MeetingResponse",
 	"Settings",
 	"Search",
 	"Find",

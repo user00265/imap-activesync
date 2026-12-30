@@ -69,8 +69,11 @@ type Folder struct {
 }
 
 // FolderHierarchy is the per-account folder list plus its FolderSync key.
+// NextID is a strictly monotonic high-water mark so deleted folder ServerIDs
+// are never recycled onto newly created folders.
 type FolderHierarchy struct {
 	SyncKey string   `json:"sync_key"`
+	NextID  int      `json:"next_id,omitempty"`
 	Folders []Folder `json:"folders"`
 }
 
@@ -78,17 +81,20 @@ type FolderHierarchy struct {
 //
 // Mail collections sync via the IMAP server's own change-tracking (CONDSTORE/
 // QRESYNC, RFC 7162) and store only a compact cursor here — no per-message rows.
-// HighestModSeq is the MODSEQ watermark; HighestSentUID is the largest UID the
-// device has been told about (so a CHANGEDSINCE result is split into adds vs.
-// flag changes); BackfillCursorUID/BackfillDone track the newest-first initial
-// paging; FilterDays records the device's sync window (a change forces a
-// re-backfill). DAV collections ignore these and keep per-item rows.
+// HighestModSeq is the MODSEQ watermark; ModSeqCursorUID is the last UID sent
+// when an incremental window splits a tied MODSEQ (0 when aligned on a MODSEQ
+// boundary); HighestSentUID is the largest UID the device has been told about
+// (so a CHANGEDSINCE result is split into adds vs. flag changes);
+// BackfillCursorUID/BackfillDone track the newest-first initial paging;
+// FilterDays records the device's sync window (a change forces a re-backfill).
+// DAV collections ignore these and keep per-item rows.
 type Collection struct {
 	CollectionID      string   `json:"collection_id"`
 	Mailbox           string   `json:"mailbox"`
 	SyncKey           string   `json:"sync_key"`
 	UIDValidity       uint32   `json:"uid_validity"`
 	HighestModSeq     uint64   `json:"highest_mod_seq,omitempty"`
+	ModSeqCursorUID   uint32   `json:"modseq_cursor_uid,omitempty"`
 	HighestSentUID    uint32   `json:"highest_sent_uid,omitempty"`
 	BackfillCursorUID uint32   `json:"backfill_cursor_uid,omitempty"`
 	BackfillDone      bool     `json:"backfill_done,omitempty"`
@@ -334,6 +340,17 @@ func (s *Store) ListCollections(ref AccountRef) ([]Collection, error) {
 		})
 	})
 	return out, err
+}
+
+// DeleteCollection removes a collection's Sync state and all of its stored
+// items in one transaction (used when a folder is removed from the hierarchy).
+func (s *Store) DeleteCollection(ref AccountRef, collectionID string) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		if err := tx.Bucket(bucketCollections).Delete(collectionKey(ref, collectionID)); err != nil {
+			return err
+		}
+		return deletePrefix(tx.Bucket(bucketItems), itemPrefix(ref, collectionID))
+	})
 }
 
 // --- Items ----------------------------------------------------------------

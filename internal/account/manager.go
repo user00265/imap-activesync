@@ -293,6 +293,28 @@ func (m *Manager) gcOnce() {
 		m.log.Debug("account GC swept", "reaped", reaped)
 	}
 	m.evictMissing()
+	m.gcContacts()
+}
+
+// gcContacts reaps stale learned contacts across all known accounts.
+func (m *Manager) gcContacts() {
+	accounts, err := m.store.ListAccounts()
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	seen := make(map[string]struct{}, len(accounts))
+	for _, a := range accounts {
+		if _, dup := seen[a.Account]; dup {
+			continue
+		}
+		seen[a.Account] = struct{}{}
+		if reaped, err := m.store.GCStaleContacts(a.Account, now); err != nil && m.log != nil {
+			m.log.Error("account GC: contact sweep failed", "account", a.Account, "err", err)
+		} else if reaped > 0 && m.log != nil {
+			m.log.Debug("account GC: reaped stale contacts", "account", a.Account, "count", reaped)
+		}
+	}
 }
 
 // evictMissing closes live accounts whose store records have been reaped.

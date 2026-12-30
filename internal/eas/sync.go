@@ -239,6 +239,12 @@ func (s *Server) handleSyncWithHeartbeat(ctx context.Context, req *Request, coll
 			wbxml.Text(wbxml.TagAirSyncCollectionId, e.id),
 			wbxml.Text(wbxml.TagAirSyncGetChanges, "1"),
 		)
+		if ws := e.elem.Child(wbxml.TagAirSyncWindowSize); ws != nil {
+			synth.Append(ws)
+		}
+		if opts := e.elem.Child(wbxml.TagAirSyncOptions); opts != nil {
+			synth.Append(opts)
+		}
 		resp, err := s.syncCollection(ctx, req, synth)
 		if err != nil {
 			return nil, err
@@ -301,7 +307,7 @@ func (s *Server) syncCollection(ctx context.Context, req *Request, c *wbxml.Elem
 		}
 	}
 	window := parseWindowSize(c)
-	filterDays := parseFilterType(c)
+	filterDays, filterPresent := parseFilterType(c)
 
 	mailbox, ok := s.mailboxForCollection(req.Account.Ref, collID)
 	if !ok {
@@ -348,6 +354,15 @@ func (s *Server) syncCollection(ctx context.Context, req *Request, c *wbxml.Elem
 	}
 
 	stored, has, err := s.store.GetCollection(req.Account.Ref, collID)
+	// Belt-and-suspenders guard: if this CollectionID's persisted state belongs
+	// to a different mailbox (e.g. from a pre-fix DB where IDs shifted), never
+	// diff across mailboxes or replay cached responses — force a clean re-prime.
+	if has && stored.Mailbox != "" && stored.Mailbox != mailbox {
+		s.clearSyncCache(req.Account.Ref, collID)
+		req.Log.Warn("sync: collection mailbox mismatch → client must re-prime",
+			"collection", collID, "stored_mailbox", stored.Mailbox, "mailbox", mailbox)
+		return collStatus(collID, "0", syncStatusInvalidKey), nil
+	}
 	// A store miss, a stale key, or an unreadable record are all reported in-band
 	// as an invalid sync key (the client re-primes from 0) — not as a transport
 	// error.
@@ -363,6 +378,12 @@ func (s *Server) syncCollection(ctx context.Context, req *Request, c *wbxml.Elem
 		req.Log.Debug("sync: invalid sync key → client must re-prime", "collection", collID,
 			"client_key", syncKey, "stored_key", stored.SyncKey, "has", has)
 		return collStatus(collID, "0", syncStatusInvalidKey), nil
+	}
+	// Preserve the collection's stored FilterDays when <Options>/<FilterType> is
+	// omitted (e.g. Partial sync or delta Sync without Options) so an absent
+	// option never wipes the sync cursor and re-backfills the folder.
+	if !filterPresent {
+		filterDays = stored.FilterDays
 	}
 
 	// Apply the client's own changes first, then compute server changes so the
@@ -417,9 +438,10 @@ func (s *Server) syncCollection(ctx context.Context, req *Request, c *wbxml.Elem
 	hasCommands := commands != nil && len(commands.Children) > 0
 	if !clientProcessed && !hasCommands {
 		// Nothing to report: keep the same key. Persist the cursor only if it
-		// actually advanced (e.g. MODSEQ moved on changes outside the window) so
-		// idle Ping→Sync cycles don't fsync on every empty poll.
-		if wantChanges && updated.HighestModSeq != stored.HighestModSeq {
+		// actually advanced (e.g. MODSEQ moved on changes outside the window, or a
+		// tied-MODSEQ cursor cleared) so idle Ping→Sync cycles don't fsync on every
+		// empty poll.
+		if wantChanges && (updated.HighestModSeq != stored.HighestModSeq || updated.ModSeqCursorUID != stored.ModSeqCursorUID) {
 			updated.CollectionID, updated.Mailbox, updated.SyncKey = collID, mailbox, stored.SyncKey
 			_ = s.store.PutCollection(req.Account.Ref, updated)
 		}
@@ -609,6 +631,7 @@ func (s *Server) planMailSync(ctx context.Context, req *Request, updated *store.
 		// restart the backfill from scratch.
 		if (updated.UIDValidity != 0 && sel.UIDValidity != 0 && updated.UIDValidity != sel.UIDValidity) || updated.FilterDays != filterDays {
 			updated.HighestModSeq = 0
+			updated.ModSeqCursorUID = 0
 			updated.HighestSentUID = 0
 			updated.BackfillCursorUID = 0
 			updated.BackfillDone = false
@@ -681,11 +704,25 @@ func (s *Server) planBackfill(cl *imapclient.Client, sel *goimap.SelectData, upd
 // (CHANGEDSINCE) plus the UIDs expunged in that window (VANISHED). New UIDs become
 // Adds, lower UIDs become flag Changes, vanished UIDs become Deletes. The cursor
 // advances to the mailbox HIGHESTMODSEQ, or — when the change set overflows the
-// window — to the last MODSEQ actually sent, so the next sync pages forward.
+// window — to the last MODSEQ actually sent (plus ModSeqCursorUID when splitting
+// inside a tied MODSEQ, since RFC 7162 §3.1.4.1 CHANGEDSINCE is strictly >).
 func (s *Server) planIncremental(cl *imapclient.Client, sel *goimap.SelectData, updated *store.Collection, collID string, window int, plan *mailPlan) error {
 	plan.mode = "incremental"
-	if sel.HighestModSeq == 0 || sel.HighestModSeq == updated.HighestModSeq {
+	if sel.HighestModSeq == 0 || (sel.HighestModSeq == updated.HighestModSeq && updated.ModSeqCursorUID == 0) {
 		return nil // nothing changed since last sync
+	}
+
+	resumingTie := updated.ModSeqCursorUID > 0
+	if resumingTie {
+		if err := s.planIncrementalTie(cl, sel, updated, collID, window, plan); err != nil {
+			return err
+		}
+		// If all remaining tied-MODSEQ items were expunged before this page ran,
+		// ModSeqCursorUID is now 0; fall through to the normal CHANGEDSINCE pass if
+		// the mailbox has newer changes.
+		if updated.ModSeqCursorUID != 0 || len(plan.adds)+len(plan.changes) > 0 || sel.HighestModSeq <= updated.HighestModSeq {
+			return nil
+		}
 	}
 
 	var us goimap.UIDSet
@@ -706,29 +743,124 @@ func (s *Server) planIncremental(cl *imapclient.Client, sel *goimap.SelectData, 
 		}
 	}
 
-	// Order changed messages by MODSEQ so a windowed overflow advances the cursor
-	// precisely; classify add-vs-change against the ORIGINAL high-water UID.
-	sort.Slice(msgs, func(i, j int) bool { return msgs[i].ModSeq < msgs[j].ModSeq })
-	type chg struct {
-		uid    goimap.UID
-		read   bool
-		modseq uint64
-		isAdd  bool
-	}
-	items := make([]chg, 0, len(msgs))
-	for _, m := range msgs {
-		items = append(items, chg{uid: m.UID, read: hasFlag(m.Flags, goimap.FlagSeen), modseq: m.ModSeq, isAdd: uint32(m.UID) > updated.HighestSentUID})
-	}
+	// Order changed messages by (MODSEQ, UID) ascending so windowed pagination
+	// across both distinct and tied MODSEQs is deterministic; classify add-vs-change
+	// against the ORIGINAL high-water UID.
+	sortMsgsByModSeqUID(msgs)
+	items := buildIncrementalItems(msgs, updated.HighestSentUID)
 
 	budget := window - len(plan.deletes)
-	if budget < 0 {
-		budget = 0
+	if budget <= 0 && len(items) > 0 {
+		// Deletes filled the window, and all VANISHED UIDs for this range are
+		// already emitted above. Send at least one item so the cursor advances
+		// instead of dropping pending items or looping on VANISHED.
+		budget = 1
 	}
 	sent := items
 	if len(items) > budget {
 		sent = items[:budget]
 		plan.more = true
 	}
+	applyIncrementalSent(sent, collID, updated, plan)
+
+	if plan.more && len(sent) > 0 {
+		last := sent[len(sent)-1]
+		updated.HighestModSeq = last.modseq
+		if items[len(sent)].modseq == last.modseq {
+			// Split inside a tied MODSEQ: record last sent UID so the next Sync
+			// resumes at this MODSEQ without dropping siblings.
+			updated.ModSeqCursorUID = uint32(last.uid)
+		} else {
+			updated.ModSeqCursorUID = 0
+		}
+	} else {
+		updated.HighestModSeq = sel.HighestModSeq
+		updated.ModSeqCursorUID = 0
+	}
+	return nil
+}
+
+// incrementalItem is one changed/added message discovered by CHANGEDSINCE.
+type incrementalItem struct {
+	uid    goimap.UID
+	read   bool
+	modseq uint64
+	isAdd  bool
+}
+
+// planIncrementalTie finishes a tied MODSEQ that was split across a window
+// boundary on the previous Sync. It processes only messages at
+// updated.HighestModSeq with UID > updated.ModSeqCursorUID; once that MODSEQ is
+// drained, ModSeqCursorUID resets to 0 and any newer MODSEQ (> HighestModSeq)
+// is picked up on the next Sync with VANISHED enabled so no expunges are missed.
+func (s *Server) planIncrementalTie(cl *imapclient.Client, sel *goimap.SelectData, updated *store.Collection, collID string, window int, plan *mailPlan) error {
+	var us goimap.UIDSet
+	us.AddRange(1, 0) // 1:*
+	opts := &goimap.FetchOptions{UID: true, Flags: true, ModSeq: true}
+	if updated.HighestModSeq > 1 {
+		opts.ChangedSince = updated.HighestModSeq - 1
+	}
+	msgs, e := cl.Fetch(us, opts).Collect()
+	if e != nil {
+		return e
+	}
+	sortMsgsByModSeqUID(msgs)
+
+	var tied []*imapclient.FetchMessageBuffer
+	for _, m := range msgs {
+		if m.ModSeq == updated.HighestModSeq && uint32(m.UID) > updated.ModSeqCursorUID {
+			tied = append(tied, m)
+		}
+	}
+	if len(tied) == 0 {
+		updated.ModSeqCursorUID = 0
+		return nil
+	}
+
+	items := buildIncrementalItems(tied, updated.HighestSentUID)
+	sent := items
+	if len(items) > window {
+		sent = items[:window]
+		plan.more = true
+	}
+	applyIncrementalSent(sent, collID, updated, plan)
+
+	if plan.more {
+		updated.ModSeqCursorUID = uint32(sent[len(sent)-1].uid)
+		return nil
+	}
+	updated.ModSeqCursorUID = 0
+	if sel.HighestModSeq > updated.HighestModSeq {
+		// Newer changes/expunges arrived while we were draining this tied MODSEQ;
+		// signal MoreAvailable so the next Sync fetches > HighestModSeq with VANISHED.
+		plan.more = true
+	}
+	return nil
+}
+
+func sortMsgsByModSeqUID(msgs []*imapclient.FetchMessageBuffer) {
+	sort.Slice(msgs, func(i, j int) bool {
+		if msgs[i].ModSeq != msgs[j].ModSeq {
+			return msgs[i].ModSeq < msgs[j].ModSeq
+		}
+		return msgs[i].UID < msgs[j].UID
+	})
+}
+
+func buildIncrementalItems(msgs []*imapclient.FetchMessageBuffer, highUID uint32) []incrementalItem {
+	items := make([]incrementalItem, 0, len(msgs))
+	for _, m := range msgs {
+		items = append(items, incrementalItem{
+			uid:    m.UID,
+			read:   hasFlag(m.Flags, goimap.FlagSeen),
+			modseq: m.ModSeq,
+			isAdd:  uint32(m.UID) > highUID,
+		})
+	}
+	return items
+}
+
+func applyIncrementalSent(sent []incrementalItem, collID string, updated *store.Collection, plan *mailPlan) {
 	for _, it := range sent {
 		if it.isAdd {
 			plan.adds = append(plan.adds, it.uid)
@@ -740,12 +872,6 @@ func (s *Server) planIncremental(cl *imapclient.Client, sel *goimap.SelectData, 
 		}
 	}
 	sort.Slice(plan.adds, func(i, j int) bool { return plan.adds[i] < plan.adds[j] })
-	if plan.more && len(sent) > 0 {
-		updated.HighestModSeq = sent[len(sent)-1].modseq
-	} else {
-		updated.HighestModSeq = sel.HighestModSeq
-	}
-	return nil
 }
 
 // planLegacy is the fallback for backends without CONDSTORE/QRESYNC: the classic
@@ -805,26 +931,31 @@ func (s *Server) planLegacy(req *Request, cl *imapclient.Client, sel *goimap.Sel
 }
 
 // parseFilterType maps the device's AirSync FilterType ([MS-ASCMD] 2.2.3.78.2,
-// email scope) to a backfill cutoff in days. 0 means no date filter (sync all).
+// email scope) to a backfill cutoff in days, and reports whether <FilterType>
+// was explicitly present in the request. 0 means no date filter (sync all).
 // FilterType is a child of the collection's Options element (like BodyPreference).
-func parseFilterType(c *wbxml.Element) int {
+func parseFilterType(c *wbxml.Element) (days int, present bool) {
 	opts := c.Child(wbxml.TagAirSyncOptions)
 	if opts == nil {
-		return 0
+		return 0, false
 	}
-	switch opts.ChildText(wbxml.TagAirSyncFilterType) {
+	ft := opts.Child(wbxml.TagAirSyncFilterType)
+	if ft == nil {
+		return 0, false
+	}
+	switch ft.Str() {
 	case "1":
-		return 1 // 1 day
+		return 1, true // 1 day
 	case "2":
-		return 3 // 3 days
+		return 3, true // 3 days
 	case "3":
-		return 7 // 1 week
+		return 7, true // 1 week
 	case "4":
-		return 14 // 2 weeks
+		return 14, true // 2 weeks
 	case "5":
-		return 30 // 1 month
+		return 30, true // 1 month
 	default:
-		return 0 // 0 or unrecognized → no filter
+		return 0, true // 0 or unrecognized → no filter
 	}
 }
 

@@ -78,6 +78,12 @@ func provisioningResponse(command string, status int) *wbxml.Element {
 	case "MeetingResponse":
 		return wbxml.Node(wbxml.TagMeetingResponseMeetingResponse,
 			wbxml.Text(wbxml.TagMeetingResponseStatus, strconv.Itoa(status)))
+	case "Find":
+		return wbxml.Node(wbxml.TagFindFind,
+			wbxml.Text(wbxml.TagFindStatus, strconv.Itoa(status)))
+	case "ResolveRecipients":
+		return wbxml.Node(wbxml.TagResolveRecipientsResolveRecipients,
+			wbxml.Text(wbxml.TagResolveRecipientsStatus, strconv.Itoa(status)))
 	default:
 		// Every registered gated command is covered above; fall back to a
 		// FolderSync-shaped status so a future command still signals provisioning.

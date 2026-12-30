@@ -3,6 +3,7 @@ package eas
 import (
 	"context"
 	"strconv"
+	"strings"
 
 	"github.com/emersion/go-imap/v2/imapclient"
 
@@ -110,9 +111,10 @@ func (s *Server) handleFolderUpdate(ctx context.Context, req *Request) (*wbxml.E
 	if !ok {
 		return folderChgResp(wbxml.TagFolderHierarchyFolderUpdate, folderChgParentNotFound, "", ""), nil
 	}
+	delim := s.hierarchyDelimiter(ctx, req.Account)
 	newMailbox := displayName
 	if parentMailbox != "" {
-		newMailbox = parentMailbox + s.hierarchyDelimiter(ctx, req.Account) + displayName
+		newMailbox = parentMailbox + delim + displayName
 	}
 
 	if err := req.Account.Do(ctx, func(_ context.Context, cl *imapclient.Client) error {
@@ -129,10 +131,20 @@ func (s *Server) handleFolderUpdate(ctx context.Context, req *Request) (*wbxml.E
 		return folderChgResp(wbxml.TagFolderHierarchyFolderUpdate, st, "", ""), nil
 	}
 
-	newHier, err := s.rebuildHierarchy(ctx, req, stored)
+	// [MS-ASCMD] 2.2.1.6 / 2.2.3.166.5: FolderUpdate renames/moves a folder in
+	// place without changing its ServerId. Rebuild the hierarchy while mapping
+	// the renamed mailbox (and any child mailboxes the IMAP server cascaded) to
+	// their existing ServerIds, then update their stored collection Mailbox fields.
+	newHier, renamedColls, err := s.rebuildHierarchyAfterRename(ctx, req, stored, folder.Mailbox, newMailbox, delim)
 	if err != nil {
 		req.Log.Error("folderupdate: rebuilding hierarchy failed", "err", err)
 		return folderChgResp(wbxml.TagFolderHierarchyFolderUpdate, folderChgServer, "", ""), nil
+	}
+	for sid, mb := range renamedColls {
+		if coll, has, cerr := s.store.GetCollection(req.Account.Ref, sid); cerr == nil && has {
+			coll.Mailbox = mb
+			_ = s.store.PutCollection(req.Account.Ref, coll)
+		}
 	}
 	req.Log.Notice("folder updated", "from", folder.Mailbox, "to", newMailbox)
 	return folderChgResp(wbxml.TagFolderHierarchyFolderUpdate, folderChgSuccess, newHier.SyncKey, ""), nil
@@ -197,22 +209,71 @@ func (s *Server) loadHierarchyForChange(req *Request, syncKey string) (store.Fol
 	return stored, folderChgSuccess
 }
 
+// remapRenamedFolders returns a copy of prev whose renamed mailbox (and any
+// child mailboxes under oldMailbox+delim that actually appear at their new path
+// in liveMailboxes) point to their new paths, plus ServerID -> new mailbox for
+// updating stored collection records.
+func remapRenamedFolders(prev store.FolderHierarchy, oldMailbox, newMailbox, delim string, liveMailboxes map[string]struct{}) (store.FolderHierarchy, map[string]string) {
+	out := prev
+	out.Folders = make([]store.Folder, len(prev.Folders))
+	copy(out.Folders, prev.Folders)
+	renamed := make(map[string]string)
+	prefix := ""
+	if delim != "" {
+		prefix = oldMailbox + delim
+	}
+	for i := range out.Folders {
+		mb := out.Folders[i].Mailbox
+		switch {
+		case mb == oldMailbox:
+			out.Folders[i].Mailbox = newMailbox
+			renamed[out.Folders[i].ServerID] = newMailbox
+		case prefix != "" && strings.HasPrefix(mb, prefix):
+			updated := newMailbox + mb[len(oldMailbox):]
+			if _, ok := liveMailboxes[updated]; ok {
+				out.Folders[i].Mailbox = updated
+				renamed[out.Folders[i].ServerID] = updated
+			}
+		}
+	}
+	return out, renamed
+}
+
 // rebuildHierarchy re-lists the backend folders after a mutation, reassigns
-// ServerIds (preserving existing ones by mailbox), bumps the SyncKey, and
-// persists the new hierarchy.
+// ServerIds (preserving existing ones by mailbox and never recycling deleted
+// IDs), bumps the SyncKey, persists the new hierarchy, and purges state for any
+// removed folders.
 func (s *Server) rebuildHierarchy(ctx context.Context, req *Request, prev store.FolderHierarchy) (store.FolderHierarchy, error) {
+	nh, _, err := s.rebuildHierarchyAfterRename(ctx, req, prev, "", "", "")
+	return nh, err
+}
+
+func (s *Server) rebuildHierarchyAfterRename(ctx context.Context, req *Request, prev store.FolderHierarchy, oldMailbox, newMailbox, delim string) (store.FolderHierarchy, map[string]string, error) {
 	infos, err := s.listFolders(ctx, req.Account)
 	if err != nil {
-		return store.FolderHierarchy{}, err
+		return store.FolderHierarchy{}, nil, err
 	}
 	infos = append(infos, s.davContactFolders(ctx, req)...)
 	infos = append(infos, s.davCalendarFolders(ctx, req)...)
 	infos = append(infos, s.davTaskFolders(ctx, req)...)
-	nh := store.FolderHierarchy{SyncKey: incKey(prev.SyncKey), Folders: assignIDs(infos, prev.Folders)}
-	if err := s.store.PutFolderHierarchy(req.Account.Ref, nh); err != nil {
-		return store.FolderHierarchy{}, err
+
+	var renamed map[string]string
+	base := prev
+	if oldMailbox != "" && newMailbox != "" {
+		live := make(map[string]struct{}, len(infos))
+		for _, in := range infos {
+			live[in.mailbox] = struct{}{}
+		}
+		base, renamed = remapRenamedFolders(prev, oldMailbox, newMailbox, delim, live)
 	}
-	return nh, nil
+
+	folders, nextID := assignIDs(infos, base)
+	nh := store.FolderHierarchy{SyncKey: incKey(prev.SyncKey), NextID: nextID, Folders: folders}
+	if err := s.store.PutFolderHierarchy(req.Account.Ref, nh); err != nil {
+		return store.FolderHierarchy{}, nil, err
+	}
+	s.purgeRemovedFolders(req.Account.Ref, base.Folders, folders)
+	return nh, renamed, nil
 }
 
 // hierarchyDelimiter returns the backend's mailbox hierarchy delimiter (default

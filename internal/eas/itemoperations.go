@@ -90,27 +90,28 @@ func (s *Server) itemOpFetch(ctx context.Context, req *Request, fetch *wbxml.Ele
 func (s *Server) itemOpFetchItem(ctx context.Context, req *Request, fetch *wbxml.Element) *wbxml.Element {
 	collID := fetch.ChildText(wbxml.TagAirSyncCollectionId)
 	serverID := fetch.ChildText(wbxml.TagAirSyncServerId)
+	var longID string
 	if collID == "" || serverID == "" {
-		// Fall back to LongId ([MS-ASCMD] 2.2.3.104): "collectionId:uid".
-		longID := fetch.ChildText(wbxml.TagSearchLongId)
+		// Fall back to LongId ([MS-ASCMD] 2.2.3.98.1): "collectionId:uid".
+		longID = fetch.ChildText(wbxml.TagSearchLongId)
 		if longID == "" {
-			return ioFetchItemError(collID, serverID, ioStatusProtocol)
+			return ioFetchItemError(collID, serverID, "", ioStatusProtocol)
 		}
 		idx := strings.IndexByte(longID, ':')
-		if idx < 0 {
-			return ioFetchItemError("", "", ioStatusProtocol)
+		if idx <= 0 {
+			return ioFetchItemError("", "", longID, ioStatusProtocol)
 		}
 		collID = longID[:idx]
-		serverID = longID[idx+1:]
+		serverID = longID
 	}
 	mailbox, ok := s.mailboxForCollection(req.Account.Ref, collID)
 	if !ok {
 		req.Log.Debug("itemoperations: fetch for unknown collection", "collection", collID, "server_id", serverID)
-		return ioFetchItemError(collID, serverID, ioStatusServer)
+		return ioFetchItemError(collID, serverID, longID, ioStatusServer)
 	}
 	uid := uidFromServerID(serverID)
 	if uid == 0 {
-		return ioFetchItemError(collID, serverID, ioStatusProtocol)
+		return ioFetchItemError(collID, serverID, longID, ioStatusProtocol)
 	}
 
 	// Parse optional byte-range ([MS-ASCMD] 2.2.3.141) and body preference
@@ -128,12 +129,12 @@ func (s *Server) itemOpFetchItem(ctx context.Context, req *Request, fetch *wbxml
 	emails, err := s.fetchEmails(ctx, req, mailbox, []goimap.UID{uid}, maxBody)
 	if err != nil {
 		req.Log.Error("itemoperations: item fetch failed", "server_id", serverID, "err", err)
-		return ioFetchItemError(collID, serverID, ioStatusServer)
+		return ioFetchItemError(collID, serverID, longID, ioStatusServer)
 	}
 	em, ok := emails[uid]
 	if !ok {
 		req.Log.Debug("itemoperations: fetched item not present on backend", "server_id", serverID)
-		return ioFetchItemError(collID, serverID, ioStatusServer)
+		return ioFetchItemError(collID, serverID, longID, ioStatusServer)
 	}
 	props := wbxml.Node(wbxml.TagItemOperationsProperties)
 	appendEmailProperties(props, em, collID, pref)
@@ -149,6 +150,20 @@ func (s *Server) itemOpFetchItem(ctx context.Context, req *Request, fetch *wbxml
 		}
 		props.Append(wbxml.Text(wbxml.TagItemOperationsRange,
 			fmt.Sprintf("%d-%d", rangeStart, actualEnd)))
+	}
+	if longID != "" {
+		// [MS-ASCMD] 4.10.3.4: a LongId fetch response echoes search:LongId and
+		// airsync:Class rather than CollectionId + ServerId.
+		className := "Email"
+		if s.collectionClass(req.Account.Ref, collID) == classNotes {
+			className = "Notes"
+		}
+		return wbxml.Node(wbxml.TagItemOperationsFetch,
+			wbxml.Text(wbxml.TagItemOperationsStatus, strconv.Itoa(ioStatusSuccess)),
+			wbxml.Text(wbxml.TagSearchLongId, longID),
+			wbxml.Text(wbxml.TagAirSyncClass, className),
+			props,
+		)
 	}
 	return wbxml.Node(wbxml.TagItemOperationsFetch,
 		wbxml.Text(wbxml.TagItemOperationsStatus, strconv.Itoa(ioStatusSuccess)),
@@ -197,10 +212,14 @@ func itemOpParseRange(fetch *wbxml.Element) (start, end int, ok bool) {
 	return s, e, true
 }
 
-func ioFetchItemError(collID, serverID string, status int) *wbxml.Element {
+func ioFetchItemError(collID, serverID, longID string, status int) *wbxml.Element {
 	f := wbxml.Node(wbxml.TagItemOperationsFetch,
 		wbxml.Text(wbxml.TagItemOperationsStatus, strconv.Itoa(status)),
 	)
+	if longID != "" {
+		f.Append(wbxml.Text(wbxml.TagSearchLongId, longID))
+		return f
+	}
 	if collID != "" {
 		f.Append(wbxml.Text(wbxml.TagAirSyncCollectionId, collID))
 	}
