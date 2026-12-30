@@ -1,8 +1,8 @@
 # Local fork of go-imap/v2
 
-Vendored from `github.com/emersion/go-imap/v2` at upstream main commit
-`3fda9fc0aafa` (2026-04-12 — the current tip; upstream is stale). Wired into the
-parent module via a `replace` directive in `../../go.mod`.
+Vendored from `github.com/emersion/go-imap/v2` at upstream `v2` commit
+`f882fa52492f` (2026-12-27, post `v2.0.0-beta.10`). Wired into the parent module
+via a `replace` directive in `../../go.mod`.
 
 ## Why fork
 
@@ -39,5 +39,17 @@ Upstream has no typed support for the `SEARCH=FUZZY` extension. Added:
 The daemon sends FUZZY + RELEVANCY only when the backend advertises `SEARCH=FUZZY`,
 and orders results by descending relevancy when scores are returned.
 
+## RFC 7162 CONDSTORE / QRESYNC
+
+Added client and in-memory server support for CONDSTORE / QRESYNC used by the
+daemon's incremental sync engine and black-box conformance tests:
+
+- `fetch.go`, `imapclient/client.go`, `imapclient/enable.go`, `imapclient/expunge.go`,
+  `imapclient/fetch.go`: `ENABLE QRESYNC`, `FETCH ... (CHANGEDSINCE ... VANISHED)`,
+  and `VANISHED` response parsing.
+- `imapserver/capability.go`, `imapserver/enable.go`, `imapserver/fetch.go`,
+  `imapserver/select.go`, and `imapserver/imapmemserver/{mailbox,message,user}.go`:
+  server-side `CONDSTORE`/`QRESYNC`, `HIGHESTMODSEQ`, `CHANGEDSINCE`, and `VANISHED`.
+
 Regenerate/refresh this fork by re-vendoring upstream and re-applying the
-`FORK PATCH` edits (NOTIFY + SEARCH=FUZZY).
+`FORK PATCH` edits (NOTIFY + SEARCH=FUZZY + CONDSTORE/QRESYNC).

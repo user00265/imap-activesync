@@ -55,6 +55,8 @@ type SelectedMailbox struct {
 	NumMessages    uint32
 	Flags          []imap.Flag
 	PermanentFlags []imap.Flag
+	// ReadOnly indicates that the mailbox is read-only.
+	ReadOnly bool
 }
 
 func (mbox *SelectedMailbox) copy() *SelectedMailbox {
@@ -502,10 +504,6 @@ func findPendingCmdByType[T command](c *Client) T {
 }
 
 func (c *Client) completeCommand(cmd command, err error) {
-	done := cmd.base().done
-	done <- err
-	close(done)
-
 	// Ensure the command is not blocked waiting on continuation requests
 	c.mutex.Lock()
 	var filtered []continuationRequest
@@ -519,6 +517,7 @@ func (c *Client) completeCommand(cmd command, err error) {
 	c.contReqs = filtered
 	c.mutex.Unlock()
 
+	// Apply side effects before completing the command
 	switch cmd := cmd.(type) {
 	case *authenticateCommand, *loginCommand:
 		if err == nil {
@@ -541,6 +540,7 @@ func (c *Client) completeCommand(cmd command, err error) {
 				NumMessages:    cmd.data.NumMessages,
 				Flags:          cmd.data.Flags,
 				PermanentFlags: cmd.data.PermanentFlags,
+				ReadOnly:       cmd.data.ReadOnly,
 			}
 			c.mutex.Unlock()
 		}
@@ -562,6 +562,10 @@ func (c *Client) completeCommand(cmd command, err error) {
 	case *ExpungeCommand:
 		close(cmd.seqNums)
 	}
+
+	done := cmd.base().done
+	done <- err
+	close(done)
 }
 
 func (c *Client) registerContReq(cmd command) *imapwire.ContinuationRequest {
@@ -733,6 +737,14 @@ func (c *Client) readResponseTagged(tag, typ string) (startTLS *startTLSCommand,
 				return nil, fmt.Errorf("in capability-data: %w", err)
 			}
 			c.setCaps(caps)
+		case "READ-ONLY": // select
+			if cmd, ok := cmd.(*SelectCommand); ok {
+				cmd.data.ReadOnly = true
+			}
+		case "READ-WRITE": // select
+			if cmd, ok := cmd.(*SelectCommand); ok {
+				cmd.data.ReadOnly = false
+			}
 		case "APPENDUID":
 			var (
 				uidValidity uint32
@@ -767,7 +779,9 @@ func (c *Client) readResponseTagged(tag, typ string) (startTLS *startTLSCommand,
 			}
 		default: // [SP 1*<any TEXT-CHAR except "]">]
 			if c.dec.SP() {
-				c.dec.DiscardUntilByte(']')
+				c.dec.DiscardUntilFunc(func(ch byte) bool {
+					return ch == ']' || ch == '\r' || ch == '\n'
+				})
 			}
 		}
 		if !c.dec.ExpectSpecial(']') {
@@ -911,7 +925,9 @@ func (c *Client) readResponseData(typ string) error {
 				}
 			default: // [SP 1*<any TEXT-CHAR except "]">]
 				if c.dec.SP() {
-					c.dec.DiscardUntilByte(']')
+					c.dec.DiscardUntilFunc(func(ch byte) bool {
+						return ch == ']' || ch == '\r' || ch == '\n'
+					})
 				}
 			}
 			if !c.dec.ExpectSpecial(']') {

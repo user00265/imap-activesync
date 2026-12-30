@@ -3,6 +3,7 @@ package imapclient
 import (
 	"fmt"
 
+	"github.com/emersion/go-imap/v2/internal"
 	"github.com/emersion/go-imap/v2/internal/imapwire"
 )
 
@@ -53,7 +54,8 @@ func (options *GetMetadataOptions) names() []string {
 func (c *Client) GetMetadata(mailbox string, entries []string, options *GetMetadataOptions) *GetMetadataCommand {
 	cmd := &GetMetadataCommand{mailbox: mailbox}
 	enc := c.beginCommand("GETMETADATA", cmd)
-	enc.SP().Mailbox(mailbox)
+	// RFC 5464 section 5 puts the options before the mailbox; the examples in section 4.2 that
+	// put them after it are corrected by verified errata 2785 and 2786.
 	if opts := options.names(); len(opts) > 0 {
 		enc.SP().List(len(opts), func(i int) {
 			opt := opts[i]
@@ -68,6 +70,7 @@ func (c *Client) GetMetadata(mailbox string, entries []string, options *GetMetad
 			}
 		})
 	}
+	enc.SP().Mailbox(mailbox)
 	enc.SP().List(len(entries), func(i int) {
 		enc.String(entries[i])
 	})
@@ -110,7 +113,7 @@ func (c *Client) handleMetadata() error {
 
 	cmd := c.findPendingCmdFunc(func(anyCmd command) bool {
 		cmd, ok := anyCmd.(*GetMetadataCommand)
-		return ok && cmd.mailbox == data.Mailbox
+		return ok && internal.MailboxEqual(cmd.mailbox, data.Mailbox)
 	})
 	if cmd != nil && len(data.EntryValues) > 0 {
 		cmd := cmd.(*GetMetadataCommand)
