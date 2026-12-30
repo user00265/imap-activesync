@@ -379,12 +379,15 @@ func scrubbedText(raw []byte) string {
 // remaining headers as body content. Only unambiguous transport names are
 // matched; common phrases like "From the desk of" are intentionally excluded.
 var mimeHeaderLineRE = regexp.MustCompile(
-	`(?i)^(return-path|received|from|to|date|subject|` +
+	`(?i)^(return-path|received|received-spf|from|to|date|subject|message-id|` +
 		`x-original-to|x-forwarded-to|delivered-to|` +
+		`dkim-signature|arc-seal|arc-message-signature|arc-authentication-results|authentication-results|` +
 		`mime-version|content-type|content-transfer-encoding)\s*:`)
 
 // stripMIMEHeaders removes a leading stray RFC 2822 header block from s.
 // When s does not start with a recognized header name, it is returned unchanged.
+// When s starts with a header name and contains no blank-line separator (e.g. a
+// truncated header-only slice), it returns "" so raw headers never leak as body.
 func stripMIMEHeaders(s string) string {
 	if !mimeHeaderLineRE.MatchString(s) {
 		return s
@@ -395,18 +398,28 @@ func stripMIMEHeaders(s string) string {
 	if i := strings.Index(s, "\n\n"); i >= 0 {
 		return s[i+2:]
 	}
-	return s
+	return ""
+}
+
+// hasHeaderBodySep reports whether raw contains an RFC 5322 header/body blank
+// line separator (CRLF+CRLF or LF+LF).
+func hasHeaderBodySep(raw []byte) bool {
+	return bytes.Contains(raw, []byte("\r\n\r\n")) || bytes.Contains(raw, []byte("\n\n"))
 }
 
 // afterFirstBlankLine returns the bytes following the first CRLF+CRLF or LF+LF
 // in raw — the body of an RFC 2822 message after stripping its header block.
-// If no blank line is found, raw is returned unchanged.
+// If no blank line is found and raw starts with a recognized RFC 2822 header,
+// nil is returned so raw headers never leak as preview text.
 func afterFirstBlankLine(raw []byte) []byte {
 	if i := bytes.Index(raw, []byte("\r\n\r\n")); i >= 0 {
 		return raw[i+4:]
 	}
 	if i := bytes.Index(raw, []byte("\n\n")); i >= 0 {
 		return raw[i+2:]
+	}
+	if mimeHeaderLineRE.Match(raw) {
+		return nil
 	}
 	return raw
 }

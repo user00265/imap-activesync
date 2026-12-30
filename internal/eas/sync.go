@@ -1,6 +1,7 @@
 package eas
 
 import (
+	"bytes"
 	"context"
 	"sort"
 	"strconv"
@@ -537,9 +538,9 @@ type overview struct {
 }
 
 // bodyFetchHeadroom is fetched on top of the client's TruncationSize to cover the
-// message headers (which precede the body in the raw message) so the truncated
-// body itself isn't cut short.
-const bodyFetchHeadroom = 8 * 1024
+// message headers (SPF/DKIM/ARC/Received chains routinely reach 10-20 KiB on
+// modern mail) plus any HTML <head>/<style> block before visible body text.
+const bodyFetchHeadroom = 32 * 1024
 
 // bodyFetchCap returns how many raw bytes to fetch per message for a list Sync:
 // the client's TruncationSize plus header headroom, or 0 (full body) when the
@@ -1012,10 +1013,14 @@ func (s *Server) fetchEmails(ctx context.Context, req *Request, mailbox string, 
 		if e != nil {
 			return e
 		}
+		var headerOnlyUIDs []goimap.UID
 		for _, m := range msgs {
 			var raw []byte
 			if len(m.BodySection) > 0 {
 				raw = m.BodySection[0].Bytes
+			}
+			if maxBody > 0 && len(raw) >= maxBody && !hasHeaderBodySep(raw) {
+				headerOnlyUIDs = append(headerOnlyUIDs, m.UID)
 			}
 			out[m.UID] = fetchedEmail{
 				uid:           m.UID,
@@ -1025,6 +1030,41 @@ func (s *Server) fetchEmails(ctx context.Context, req *Request, mailbox string, 
 				internalDate:  m.InternalDate,
 				raw:           raw,
 				bodyStructure: m.BodyStructure,
+			}
+		}
+		// If a partial fetch truncated inside a very large header block (>32 KiB),
+		// fetch only the MIME body-decoding headers plus BODY.PEEK[TEXT]<0.maxBody>
+		// on the same connection so transport headers never starve the body preview.
+		if len(headerOnlyUIDs) > 0 {
+			hdrSec := &goimap.FetchItemBodySection{
+				Specifier:    goimap.PartSpecifierHeader,
+				HeaderFields: []string{"Content-Type", "Content-Transfer-Encoding"},
+				Peek:         true,
+			}
+			txtSec := &goimap.FetchItemBodySection{
+				Specifier: goimap.PartSpecifierText,
+				Partial:   &goimap.SectionPartial{Offset: 0, Size: int64(maxBody)},
+				Peek:      true,
+			}
+			fallbackMsgs, ferr := cl.Fetch(goimap.UIDSetNum(headerOnlyUIDs...), &goimap.FetchOptions{
+				UID:         true,
+				BodySection: []*goimap.FetchItemBodySection{hdrSec, txtSec},
+			}).Collect()
+			if ferr == nil {
+				for _, fm := range fallbackMsgs {
+					em, ok := out[fm.UID]
+					if !ok {
+						continue
+					}
+					hdr := bytes.TrimRight(fm.FindBodySection(hdrSec), "\r\n")
+					txt := fm.FindBodySection(txtSec)
+					if len(hdr) > 0 {
+						em.raw = append(append(hdr, "\r\n\r\n"...), txt...)
+					} else {
+						em.raw = append([]byte("\r\n"), txt...)
+					}
+					out[fm.UID] = em
+				}
 			}
 		}
 		return nil

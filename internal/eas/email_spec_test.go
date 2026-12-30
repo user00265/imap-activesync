@@ -432,3 +432,40 @@ func TestEmail_AttachmentSchema(t *testing.T) {
 		}
 	}
 }
+
+// TestEmail_LargeHeaderBlockNeverLeaksIntoSummary verifies that a message whose
+// transport headers exceed bodyFetchHeadroom (>32 KiB, e.g. large DKIM/ARC/
+// Received chains) still delivers the actual message body as the truncated
+// summary instead of leaking "Return-Path: ..." headers.
+func TestEmail_LargeHeaderBlockNeverLeaksIntoSummary(t *testing.T) {
+	h, inbox := emailHarness(t)
+	var b strings.Builder
+	b.WriteString("Return-Path: <bounce@example.com>\r\n")
+	for range 450 {
+		b.WriteString("Received: from mx-relay-01.example.com by mx-edge-02.example.com with ESMTPS; Mon, 01 Jun 2026 12:00:00 +0000\r\n")
+	}
+	b.WriteString("From: alice@example.com\r\n")
+	b.WriteString("To: bob@example.com\r\n")
+	b.WriteString("Subject: Huge headers\r\n")
+	b.WriteString("Date: Mon, 01 Jun 2026 12:00:00 +0000\r\n")
+	b.WriteString("Content-Type: text/plain; charset=utf-8\r\n\r\n")
+	b.WriteString("Actual message summary text.\r\n")
+	h.imapAppend("INBOX", b.String())
+
+	key := h.prime(inbox)
+	rc := h.syncRawCollection(wbxml.Node(wbxml.TagAirSyncCollection,
+		wbxml.Text(wbxml.TagAirSyncSyncKey, key),
+		wbxml.Text(wbxml.TagAirSyncCollectionId, inbox),
+		wbxml.Node(wbxml.TagAirSyncOptions,
+			wbxml.Node(wbxml.TagAirSyncBaseBodyPreference,
+				wbxml.Text(wbxml.TagAirSyncBaseType, "1"),
+				wbxml.Text(wbxml.TagAirSyncBaseTruncationSize, "512")))))
+	ad := rc.Child(wbxml.TagAirSyncCommands).Child(wbxml.TagAirSyncAdd).Child(wbxml.TagAirSyncApplicationData)
+	data := ad.Child(wbxml.TagAirSyncBaseBody).ChildText(wbxml.TagAirSyncBaseData)
+	if strings.Contains(data, "Return-Path") || strings.Contains(data, "Received:") {
+		t.Fatalf("summary leaked transport headers: %q", data)
+	}
+	if !strings.Contains(data, "Actual message summary text.") {
+		t.Errorf("summary missing real body text, got: %q", data)
+	}
+}

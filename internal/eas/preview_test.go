@@ -161,6 +161,12 @@ func TestStripMIMEHeaders(t *testing.T) {
 			strip: false,
 			want:  "From the desk of Alice:\n\nPlease review the document.",
 		},
+		{
+			name:  "unterminated header block returns empty instead of leaking",
+			in:    "Return-Path: <bounce@example.com>\r\nReceived: from mx.example.com\r\nDKIM-Signature: v=1; a=rsa-sha256;",
+			strip: true,
+			want:  "",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -171,9 +177,24 @@ func TestStripMIMEHeaders(t *testing.T) {
 			if !tc.strip && got != tc.in {
 				t.Errorf("expected text unchanged, got: %q", got)
 			}
-			if !strings.Contains(got, tc.want) {
+			if tc.want == "" && got != "" {
+				t.Errorf("want empty result, got: %q", got)
+			} else if tc.want != "" && !strings.Contains(got, tc.want) {
 				t.Errorf("want %q in result, got: %q", tc.want, got)
 			}
 		})
+	}
+}
+
+// TestPreview_TruncatedHeaderOnlyNeverLeaks verifies that a raw slice truncated
+// mid-header (no blank line before EOF) produces an empty preview rather than
+// surfacing "Return-Path: ..." as the message summary.
+func TestPreview_TruncatedHeaderOnlyNeverLeaks(t *testing.T) {
+	raw := []byte("Return-Path: <bounce@example.com>\r\n" +
+		"Delivered-To: user@example.com\r\n" +
+		"Received: from mail.example.com by mx.example.com\r\n" +
+		"DKIM-Signature: v=1; a=rsa-sha256; d=example.com; s=sel1;")
+	if got := scrubbedText(raw); got != "" {
+		t.Errorf("scrubbedText(truncated header-only) = %q, want empty", got)
 	}
 }
