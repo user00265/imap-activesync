@@ -415,6 +415,41 @@ func TestClearItems_ScopedToCollection(t *testing.T) {
 	}
 }
 
+func TestDeleteCollection_RemovesCollectionAndItems(t *testing.T) {
+	s := newStore(t)
+	ref := store.AccountRef{DeviceID: "dev-A", Account: "alice@example.com"}
+	if err := s.PutCollection(ref, store.Collection{CollectionID: "1", Mailbox: "Old", SyncKey: "5"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutCollection(ref, store.Collection{CollectionID: "2", Mailbox: "Keep", SyncKey: "3"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutItem(ref, "1", store.Item{ServerID: "1:10"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutItem(ref, "2", store.Item{ServerID: "2:20"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.DeleteCollection(ref, "1"); err != nil {
+		t.Fatalf("DeleteCollection: %v", err)
+	}
+	if _, found, _ := s.GetCollection(ref, "1"); found {
+		t.Error("DeleteCollection left collection 1 in store")
+	}
+	var c1 int
+	_ = s.ForEachItem(ref, "1", func(store.Item) error { c1++; return nil })
+	if c1 != 0 {
+		t.Errorf("DeleteCollection left %d items in collection 1", c1)
+	}
+	if _, found, _ := s.GetCollection(ref, "2"); !found {
+		t.Error("DeleteCollection removed sibling collection 2")
+	}
+	if _, found, _ := s.GetItem(ref, "2", "2:20"); !found {
+		t.Error("DeleteCollection removed sibling collection 2 items")
+	}
+}
+
 // --- ISOLATION: same account, different device ---------------------------
 
 // TestAccountIsolation_SameAccountDifferentDevice pins that DeviceID is part of

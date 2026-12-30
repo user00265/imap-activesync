@@ -40,3 +40,9 @@ run *ARGS:
 # Tidy module dependencies.
 tidy:
     go mod tidy
+
+# Report per-package and total statement coverage.
+cover:
+    @prof="$(mktemp)"; trap 'rm -f "$prof"' EXIT; \
+    go test -count=1 -coverprofile="$prof" ./... && \
+    go tool cover -func="$prof" | tail -n 1

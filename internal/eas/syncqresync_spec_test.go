@@ -123,13 +123,14 @@ func (h *harness) imapStoreSeen(mailbox string, uid uint32) {
 	}
 }
 
-// imapExpunge permanently removes a message on the backend (a server-side delete).
-func (h *harness) imapExpunge(mailbox string, uid uint32) {
+// imapExpunge permanently removes a message from INBOX on the backend (a
+// server-side delete).
+func (h *harness) imapExpunge(uid uint32) {
 	h.t.Helper()
 	c := h.imapClient()
 	defer func() { _ = c.Logout().Wait() }()
-	if _, err := c.Select(mailbox, nil).Wait(); err != nil {
-		h.t.Fatalf("select %q: %v", mailbox, err)
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		h.t.Fatalf("select INBOX: %v", err)
 	}
 	if _, err := c.Store(goimap.UIDSetNum(goimap.UID(uid)),
 		&goimap.StoreFlags{Op: goimap.StoreFlagsAdd, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Collect(); err != nil {
@@ -261,7 +262,7 @@ func TestSync_QResync_IncrementalDelete(t *testing.T) {
 	}
 	key, _ := h.drainBackfill(inbox, h.prime(inbox), 50)
 
-	h.imapExpunge("INBOX", 2)
+	h.imapExpunge(2)
 	rc := h.syncWindow(inbox, key, 50)
 	deletes := cmdServerIDs(rc, wbxml.TagAirSyncDelete)
 	if len(deletes) != 1 || deletes[0] != inbox+":2" {
@@ -299,5 +300,238 @@ func TestSync_QResync_FilterTypeBoundsBackfill(t *testing.T) {
 	}
 	if got[inbox+":1"] || got[inbox+":2"] {
 		t.Errorf("filtered backfill leaked old mail: %v", adds)
+	}
+}
+
+// TestSync_QResync_TiedModSeqPaginationPreservesAllFlagChanges verifies that
+// when a single IMAP STORE assigns the same MODSEQ to more messages than fit in
+// WindowSize, paginating across windows delivers every Read flag change without
+// dropping siblings (RFC 7162 §3.1.4.1: CHANGEDSINCE is strictly >).
+func TestSync_QResync_TiedModSeqPaginationPreservesAllFlagChanges(t *testing.T) {
+	h, inbox := qresyncHarness(t)
+	for i := range 6 {
+		seedEmail(h, "INBOX", "a@example.com", "b@example.com", "m"+strconv.Itoa(i), "body")
+	}
+	key, _ := h.drainBackfill(inbox, h.prime(inbox), 50)
+
+	// Mark all 6 messages \Seen in one IMAP STORE so they share one MODSEQ.
+	c := h.imapClient()
+	defer func() { _ = c.Logout().Wait() }()
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("select INBOX: %v", err)
+	}
+	var allUIDs goimap.UIDSet
+	allUIDs.AddRange(1, 6)
+	if _, err := c.Store(allUIDs, &goimap.StoreFlags{
+		Op:    goimap.StoreFlagsAdd,
+		Flags: []goimap.Flag{goimap.FlagSeen},
+	}, nil).Collect(); err != nil {
+		t.Fatalf("batch store \\Seen: %v", err)
+	}
+
+	gotChanges := map[string]int{}
+	for range 20 {
+		rc := h.syncWindow(inbox, key, 2)
+		if st := rc.ChildText(wbxml.TagAirSyncStatus); st != "1" {
+			t.Fatalf("Sync Status = %q, want 1", st)
+		}
+		for _, sid := range cmdServerIDs(rc, wbxml.TagAirSyncChange) {
+			read, ok := changeReadValue(rc, sid)
+			if !ok || read != "1" {
+				t.Errorf("change %q Read = %q (ok=%v), want 1", sid, read, ok)
+			}
+			gotChanges[sid]++
+		}
+		key = rc.ChildText(wbxml.TagAirSyncSyncKey)
+		if rc.Child(wbxml.TagAirSyncMoreAvailable) == nil {
+			break
+		}
+	}
+	for u := 1; u <= 6; u++ {
+		sid := inbox + ":" + strconv.Itoa(u)
+		if gotChanges[sid] != 1 {
+			t.Errorf("change %q delivered %d times, want 1 (all=%v)", sid, gotChanges[sid], gotChanges)
+		}
+	}
+}
+
+// TestSync_QResync_DeleteOverflowDoesNotDropItems verifies that when VANISHED
+// deletes meet or exceed WindowSize alongside pending new mail, the new mail is
+// not dropped by advancing HighestModSeq past unsent items.
+func TestSync_QResync_DeleteOverflowDoesNotDropItems(t *testing.T) {
+	h, inbox := qresyncHarness(t)
+	for i := range 5 {
+		seedEmail(h, "INBOX", "a@example.com", "b@example.com", "m"+strconv.Itoa(i), "body")
+	}
+	key, _ := h.drainBackfill(inbox, h.prime(inbox), 50)
+
+	// Expunge 3 messages (exceeding WindowSize=2) and append 2 new messages.
+	h.imapExpunge(1)
+	h.imapExpunge(2)
+	h.imapExpunge(3)
+	seedEmail(h, "INBOX", "c@example.com", "b@example.com", "new1", "body")
+	seedEmail(h, "INBOX", "c@example.com", "b@example.com", "new2", "body")
+
+	gotDeletes := map[string]bool{}
+	gotAdds := map[string]bool{}
+	for range 20 {
+		rc := h.syncWindow(inbox, key, 2)
+		if st := rc.ChildText(wbxml.TagAirSyncStatus); st != "1" {
+			t.Fatalf("Sync Status = %q, want 1", st)
+		}
+		for _, sid := range cmdServerIDs(rc, wbxml.TagAirSyncDelete) {
+			gotDeletes[sid] = true
+		}
+		for _, sid := range cmdServerIDs(rc, wbxml.TagAirSyncAdd) {
+			gotAdds[sid] = true
+		}
+		key = rc.ChildText(wbxml.TagAirSyncSyncKey)
+		if rc.Child(wbxml.TagAirSyncMoreAvailable) == nil {
+			break
+		}
+	}
+	for u := 1; u <= 3; u++ {
+		if !gotDeletes[inbox+":"+strconv.Itoa(u)] {
+			t.Errorf("missing delete for %s:%d (got %v)", inbox, u, gotDeletes)
+		}
+	}
+	for u := 6; u <= 7; u++ {
+		if !gotAdds[inbox+":"+strconv.Itoa(u)] {
+			t.Errorf("missing add for %s:%d (got %v)", inbox, u, gotAdds)
+		}
+	}
+}
+
+// TestSync_QResync_PartialSyncPreservesFilterType verifies that a Partial Sync
+// (which omits <Options>/<FilterType>) preserves the collection's stored
+// FilterDays instead of resetting the cursor and re-backfilling older messages.
+func TestSync_QResync_PartialSyncPreservesFilterType(t *testing.T) {
+	h, inbox := qresyncHarness(t)
+	old := time.Now().AddDate(0, 0, -90)
+	recent := time.Now().AddDate(0, 0, -2)
+	msg := func(subj string) string {
+		return "From: a@example.com\r\nTo: b@example.com\r\nSubject: " + subj +
+			"\r\nDate: Mon, 01 Jun 2026 12:00:00 +0000\r\n" +
+			"Content-Type: text/plain; charset=utf-8\r\n\r\nbody\r\n"
+	}
+	h.imapAppendAt(msg("old1"), old)    // uid 1
+	h.imapAppendAt(msg("new1"), recent) // uid 2
+
+	rc := h.syncFilter(inbox, h.prime(inbox), 50, 5) // 30 days
+	if adds := cmdServerIDs(rc, wbxml.TagAirSyncAdd); len(adds) != 1 || adds[0] != inbox+":2" {
+		t.Fatalf("initial filtered adds = %v, want [%s:2]", adds, inbox)
+	}
+
+	// Partial Sync omits <Options>: must NOT reset FilterDays or re-backfill old1.
+	partial := h.post("Sync", wbxml.Node(wbxml.TagAirSyncSync, wbxml.Empty(wbxml.TagAirSyncPartial)))
+	colls := partial.Child(wbxml.TagAirSyncCollections)
+	if colls == nil {
+		t.Fatal("Partial Sync returned no Collections")
+	}
+	for _, c := range colls.ChildrenWith(wbxml.TagAirSyncCollection) {
+		if c.ChildText(wbxml.TagAirSyncCollectionId) != inbox {
+			continue
+		}
+		if adds := cmdServerIDs(c, wbxml.TagAirSyncAdd); len(adds) != 0 {
+			t.Errorf("Partial Sync re-backfilled %v after filtered sync", adds)
+		}
+	}
+
+	// Explicitly clearing the filter with FilterType=0 (or an unrecognized enum
+	// value, which falls back to 0) must reset the cursor and backfill old1.
+	key := rc.ChildText(wbxml.TagAirSyncSyncKey)
+	cleared := h.syncRawCollection(wbxml.Node(wbxml.TagAirSyncCollection,
+		wbxml.Text(wbxml.TagAirSyncSyncKey, key),
+		wbxml.Text(wbxml.TagAirSyncCollectionId, inbox),
+		wbxml.Text(wbxml.TagAirSyncWindowSize, "50"),
+		wbxml.Node(wbxml.TagAirSyncOptions,
+			wbxml.Text(wbxml.TagAirSyncFilterType, "0"))))
+	if st := cleared.ChildText(wbxml.TagAirSyncStatus); st != "1" {
+		t.Fatalf("FilterType=0 Sync Status = %q, want 1", st)
+	}
+	clearedAdds := map[string]bool{}
+	for _, sid := range cmdServerIDs(cleared, wbxml.TagAirSyncAdd) {
+		clearedAdds[sid] = true
+	}
+	if !clearedAdds[inbox+":1"] {
+		t.Errorf("explicit FilterType=0 did not backfill older message %s:1 (got %v)", inbox, clearedAdds)
+	}
+
+	// Junk FilterType value must not fail with HTTP 500 or Status 4; it falls
+	// back gracefully to 0 (no filter).
+	junk := h.syncRawCollection(wbxml.Node(wbxml.TagAirSyncCollection,
+		wbxml.Text(wbxml.TagAirSyncSyncKey, cleared.ChildText(wbxml.TagAirSyncSyncKey)),
+		wbxml.Text(wbxml.TagAirSyncCollectionId, inbox),
+		wbxml.Text(wbxml.TagAirSyncWindowSize, "50"),
+		wbxml.Node(wbxml.TagAirSyncOptions,
+			wbxml.Text(wbxml.TagAirSyncFilterType, "garbage"))))
+	if st := junk.ChildText(wbxml.TagAirSyncStatus); st != "1" {
+		t.Errorf("junk FilterType Status = %q, want 1 (graceful fallback)", st)
+	}
+}
+
+// TestSync_QResync_ConcurrentExpungeDuringTiedModSeq verifies that an expunge
+// arriving while the client is mid-pagination of a tied MODSEQ is not missed
+// once the tied MODSEQ finishes draining (RFC 7162 §3.2.6 VANISHED).
+func TestSync_QResync_ConcurrentExpungeDuringTiedModSeq(t *testing.T) {
+	h, inbox := qresyncHarness(t)
+	for i := range 6 {
+		seedEmail(h, "INBOX", "a@example.com", "b@example.com", "m"+strconv.Itoa(i), "body")
+	}
+	key, _ := h.drainBackfill(inbox, h.prime(inbox), 50)
+
+	// Mark all 6 messages \Seen in one IMAP STORE so they share one MODSEQ.
+	c := h.imapClient()
+	defer func() { _ = c.Logout().Wait() }()
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("select INBOX: %v", err)
+	}
+	var allUIDs goimap.UIDSet
+	allUIDs.AddRange(1, 6)
+	if _, err := c.Store(allUIDs, &goimap.StoreFlags{
+		Op:    goimap.StoreFlagsAdd,
+		Flags: []goimap.Flag{goimap.FlagSeen},
+	}, nil).Collect(); err != nil {
+		t.Fatalf("batch store \\Seen: %v", err)
+	}
+
+	// Page 1 of the tied MODSEQ (2 of 6).
+	p1 := h.syncWindow(inbox, key, 2)
+	if p1.Child(wbxml.TagAirSyncMoreAvailable) == nil {
+		t.Fatal("page 1 must carry MoreAvailable")
+	}
+	key = p1.ChildText(wbxml.TagAirSyncSyncKey)
+
+	// Expunge UID 1 on the backend while tied-MODSEQ pagination is in progress.
+	h.imapExpunge(1)
+
+	gotDeletes := map[string]bool{}
+	gotChanges := map[string]bool{}
+	for _, sid := range cmdServerIDs(p1, wbxml.TagAirSyncChange) {
+		gotChanges[sid] = true
+	}
+	for range 20 {
+		rc := h.syncWindow(inbox, key, 2)
+		if st := rc.ChildText(wbxml.TagAirSyncStatus); st != "1" {
+			t.Fatalf("Sync Status = %q, want 1", st)
+		}
+		for _, sid := range cmdServerIDs(rc, wbxml.TagAirSyncChange) {
+			gotChanges[sid] = true
+		}
+		for _, sid := range cmdServerIDs(rc, wbxml.TagAirSyncDelete) {
+			gotDeletes[sid] = true
+		}
+		key = rc.ChildText(wbxml.TagAirSyncSyncKey)
+		if rc.Child(wbxml.TagAirSyncMoreAvailable) == nil {
+			break
+		}
+	}
+	if !gotDeletes[inbox+":1"] {
+		t.Errorf("concurrent expunge %s:1 was missed during tied-MODSEQ pagination (deletes=%v)", inbox, gotDeletes)
+	}
+	for u := 2; u <= 6; u++ {
+		if !gotChanges[inbox+":"+strconv.Itoa(u)] {
+			t.Errorf("missing change for %s:%d (changes=%v)", inbox, u, gotChanges)
+		}
 	}
 }

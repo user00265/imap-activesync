@@ -106,3 +106,92 @@ func TestItemOperations_FetchUnknownReferenceFails(t *testing.T) {
 		t.Errorf("Fetch of unknown FileReference returned Status 1 (success); want a failure status")
 	}
 }
+
+// TestItemOperations_FetchByLongID verifies that a full-item Fetch using the
+// search:LongId returned by Search succeeds with Status 1, echoes search:LongId,
+// and returns the message Properties ([MS-ASCMD] 2.2.1.10 / 4.10.3.4).
+func TestItemOperations_FetchByLongID(t *testing.T) {
+	h, inbox := emailHarness(t)
+	seedEmail(h, "INBOX", "alice@example.com", "bob@example.com", "Findable needle", "secret body")
+
+	searchResp := h.post("Search", wbxml.Node(wbxml.TagSearchSearch,
+		wbxml.Node(wbxml.TagSearchStore,
+			wbxml.Text(wbxml.TagSearchName, "Mailbox"),
+			wbxml.Node(wbxml.TagSearchQuery,
+				wbxml.Node(wbxml.TagSearchAnd,
+					wbxml.Text(wbxml.TagAirSyncCollectionId, inbox),
+					wbxml.Text(wbxml.TagSearchFreeText, "needle"),
+				)))))
+	storeEl := searchResp.Child(wbxml.TagSearchResponse).Child(wbxml.TagSearchStore)
+	res := storeEl.Child(wbxml.TagSearchResult)
+	if res == nil {
+		t.Fatal("Search returned no Result")
+	}
+	longID := res.ChildText(wbxml.TagSearchLongId)
+	if longID == "" {
+		t.Fatal("Search Result had empty LongId")
+	}
+
+	req := wbxml.Node(wbxml.TagItemOperationsItemOperations,
+		wbxml.Node(wbxml.TagItemOperationsFetch,
+			wbxml.Text(wbxml.TagItemOperationsStore, "Mailbox"),
+			wbxml.Text(wbxml.TagSearchLongId, longID)))
+	resp := h.post("ItemOperations", req)
+	if got := resp.ChildText(wbxml.TagItemOperationsStatus); got != "1" {
+		t.Fatalf("ItemOperations Status = %q, want 1", got)
+	}
+	fetch := resp.Child(wbxml.TagItemOperationsResponse).Child(wbxml.TagItemOperationsFetch)
+	if fetch == nil {
+		t.Fatal("ItemOperations response has no Fetch")
+	}
+	if got := fetch.ChildText(wbxml.TagItemOperationsStatus); got != "1" {
+		t.Fatalf("Fetch(LongId) Status = %q, want 1", got)
+	}
+	if got := fetch.ChildText(wbxml.TagSearchLongId); got != longID {
+		t.Errorf("Fetch(LongId) echoed LongId = %q, want %q", got, longID)
+	}
+	props := fetch.Child(wbxml.TagItemOperationsProperties)
+	if props == nil || props.ChildText(wbxml.TagEmailSubject) != "Findable needle" {
+		t.Errorf("Fetch(LongId) Properties missing expected subject")
+	}
+}
+
+// TestItemOperations_FetchByLongID_RejectsMalformedAndMissing verifies the
+// reject paths for search:LongId Fetch ([MS-ASCMD] 2.2.3.177.8): malformed
+// LongIds return Status 2 (protocol error) and unknown collections or missing
+// UIDs return Status 3 (server miss), echoing search:LongId cleanly.
+func TestItemOperations_FetchByLongID_RejectsMalformedAndMissing(t *testing.T) {
+	h, inbox := emailHarness(t)
+
+	cases := []struct {
+		name       string
+		longID     string
+		wantStatus string
+	}{
+		{"no_colon", "notalongid", "2"},
+		{"empty_collection", ":42", "2"},
+		{"non_numeric_uid", inbox + ":notanumber", "2"},
+		{"zero_uid", inbox + ":0", "2"},
+		{"unknown_collection", "9999:1", "3"},
+		{"missing_uid", inbox + ":99999", "3"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := wbxml.Node(wbxml.TagItemOperationsItemOperations,
+				wbxml.Node(wbxml.TagItemOperationsFetch,
+					wbxml.Text(wbxml.TagItemOperationsStore, "Mailbox"),
+					wbxml.Text(wbxml.TagSearchLongId, tc.longID)))
+			resp := h.post("ItemOperations", req)
+			fetch := resp.Child(wbxml.TagItemOperationsResponse).Child(wbxml.TagItemOperationsFetch)
+			if fetch == nil {
+				t.Fatal("ItemOperations response has no Fetch")
+			}
+			if got := fetch.ChildText(wbxml.TagItemOperationsStatus); got != tc.wantStatus {
+				t.Errorf("Fetch(LongId=%q) Status = %q, want %s", tc.longID, got, tc.wantStatus)
+			}
+			if got := fetch.ChildText(wbxml.TagSearchLongId); got != tc.longID {
+				t.Errorf("Fetch(LongId=%q) echoed LongId = %q", tc.longID, got)
+			}
+		})
+	}
+}

@@ -144,3 +144,79 @@ func TestProvision_AckWrongKeyRejected(t *testing.T) {
 		t.Errorf("ack with wrong key Policy Status = %q, want 5 (acknowledged wrong policy key)", st)
 	}
 }
+
+// TestProvisioning_EnforcedFindAndResolveRecipientsReturnCommandRoot verifies
+// that Find and ResolveRecipients enforce policy keys under their own command
+// root elements (142 missing, 144 wrong key, 1 valid key) rather than falling
+// back to FolderSync ([MS-ASCMD] §2.2.2).
+func TestProvisioning_EnforcedFindAndResolveRecipientsReturnCommandRoot(t *testing.T) {
+	h := newHarness(t, harnessOpts{extraYAML: enforceYAML})
+
+	postKeyed := func(cmd string, root *wbxml.Element, policyKey string) *wbxml.Element {
+		t.Helper()
+		body, err := wbxml.Marshal(root)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", cmd, err)
+		}
+		u := h.baseURL + "/Microsoft-Server-ActiveSync?User=u&DeviceId=" + h.deviceID + "&DeviceType=SmartPhone&Cmd=" + cmd
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, u, bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Authorization", h.auth)
+		req.Header.Set("Content-Type", "application/vnd.ms-sync.wbxml")
+		req.Header.Set("MS-ASProtocolVersion", "16.1")
+		if policyKey != "" {
+			req.Header.Set(wire.HeaderPolicyKey, policyKey)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: HTTP %d", cmd, resp.StatusCode)
+		}
+		buf := new(bytes.Buffer)
+		if _, err := buf.ReadFrom(resp.Body); err != nil {
+			t.Fatalf("read %s body: %v", cmd, err)
+		}
+		out, err := wbxml.Unmarshal(buf.Bytes())
+		if err != nil {
+			t.Fatalf("decode %s: %v", cmd, err)
+		}
+		return out
+	}
+
+	// Missing policy key → 142 under each command's own root.
+	findNoKey := postKeyed("Find", wbxml.Node(wbxml.TagFindFind), "")
+	if findNoKey.Tag != wbxml.TagFindFind || findNoKey.ChildText(wbxml.TagFindStatus) != "142" {
+		t.Errorf("unprovisioned Find = (%v, status %q), want (Find, 142)",
+			findNoKey.Tag, findNoKey.ChildText(wbxml.TagFindStatus))
+	}
+	rrNoKey := postKeyed("ResolveRecipients", wbxml.Node(wbxml.TagResolveRecipientsResolveRecipients), "")
+	if rrNoKey.Tag != wbxml.TagResolveRecipientsResolveRecipients || rrNoKey.ChildText(wbxml.TagResolveRecipientsStatus) != "142" {
+		t.Errorf("unprovisioned ResolveRecipients = (%v, status %q), want (ResolveRecipients, 142)",
+			rrNoKey.Tag, rrNoKey.ChildText(wbxml.TagResolveRecipientsStatus))
+	}
+
+	// Provision, then verify wrong key → 144 and valid key → 1.
+	key := h.provisionFinalKey()
+
+	findWrong := postKeyed("Find", wbxml.Node(wbxml.TagFindFind), "987654321")
+	if findWrong.Tag != wbxml.TagFindFind || findWrong.ChildText(wbxml.TagFindStatus) != "144" {
+		t.Errorf("wrong-key Find = (%v, status %q), want (Find, 144)",
+			findWrong.Tag, findWrong.ChildText(wbxml.TagFindStatus))
+	}
+	rrWrong := postKeyed("ResolveRecipients", wbxml.Node(wbxml.TagResolveRecipientsResolveRecipients), "987654321")
+	if rrWrong.Tag != wbxml.TagResolveRecipientsResolveRecipients || rrWrong.ChildText(wbxml.TagResolveRecipientsStatus) != "144" {
+		t.Errorf("wrong-key ResolveRecipients = (%v, status %q), want (ResolveRecipients, 144)",
+			rrWrong.Tag, rrWrong.ChildText(wbxml.TagResolveRecipientsStatus))
+	}
+
+	rrOK := postKeyed("ResolveRecipients", wbxml.Node(wbxml.TagResolveRecipientsResolveRecipients,
+		wbxml.Text(wbxml.TagResolveRecipientsTo, "alice@example.com")), key)
+	if rrOK.ChildText(wbxml.TagResolveRecipientsStatus) != "1" {
+		t.Errorf("valid-key ResolveRecipients Status = %q, want 1", rrOK.ChildText(wbxml.TagResolveRecipientsStatus))
+	}
+}

@@ -155,3 +155,121 @@ func TestFolderUpdate_RenamesUserMailbox(t *testing.T) {
 		t.Error("FolderUpdate did not rename the mailbox on the IMAP backend")
 	}
 }
+
+// TestFolderUpdate_PreservesServerIDAcrossSync verifies that renaming a folder
+// via FolderUpdate keeps its existing ServerId so subsequent Sync calls on that
+// ServerId continue without Status 12 or re-priming ([MS-ASCMD] 2.2.1.6 /
+// 2.2.3.166.5).
+func TestFolderUpdate_PreservesServerIDAcrossSync(t *testing.T) {
+	h := newHarness(t, harnessOpts{qresync: true, mailboxes: []string{"OldName"}})
+	key := h.folderSyncKey()
+	collID := h.folderOfType("12")
+
+	seedEmail(h, "OldName", "a@example.com", "b@example.com", "first", "body1")
+	syncKey, adds := h.drainBackfill(collID, h.prime(collID), 50)
+	if len(adds) != 1 {
+		t.Fatalf("initial backfill returned %d adds, want 1", len(adds))
+	}
+
+	resp := h.post("FolderUpdate", wbxml.Node(wbxml.TagFolderHierarchyFolderUpdate,
+		wbxml.Text(wbxml.TagFolderHierarchySyncKey, key),
+		wbxml.Text(wbxml.TagFolderHierarchyServerId, collID),
+		wbxml.Text(wbxml.TagFolderHierarchyParentId, "0"),
+		wbxml.Text(wbxml.TagFolderHierarchyDisplayName, "NewName")))
+	if st := resp.ChildText(wbxml.TagFolderHierarchyStatus); st != "1" {
+		t.Fatalf("FolderUpdate Status = %q, want 1", st)
+	}
+
+	// New mail in the renamed mailbox must sync under the original ServerId and SyncKey.
+	seedEmail(h, "NewName", "c@example.com", "b@example.com", "second", "body2")
+	rc := h.syncWindow(collID, syncKey, 50)
+	if got := rc.ChildText(wbxml.TagAirSyncStatus); got != "1" {
+		t.Fatalf("post-rename Sync Status = %q, want 1", got)
+	}
+	newAdds := cmdServerIDs(rc, wbxml.TagAirSyncAdd)
+	if len(newAdds) != 1 {
+		t.Fatalf("post-rename Sync adds = %v, want 1 new message", newAdds)
+	}
+}
+
+// TestFolderUpdate_ReparentsChildAndRejectsJunk verifies that reparenting a
+// child folder via FolderUpdate preserves its ServerId across subsequent Syncs,
+// and that invalid FolderUpdate inputs are rejected with their spec Status codes
+// ([MS-ASCMD] 2.2.3.177.6: 2=special, 4=not found, 5=parent not found,
+// 9=sync key mismatch, 10=format).
+func TestFolderUpdate_ReparentsChildAndRejectsJunk(t *testing.T) {
+	h := newHarness(t, harnessOpts{qresync: true, mailboxes: []string{"ParentA", "ParentB", "ParentA/Child"}})
+	first := h.post("FolderSync", wbxml.Node(wbxml.TagFolderHierarchyFolderSync,
+		wbxml.Text(wbxml.TagFolderHierarchySyncKey, "0")))
+	key := first.ChildText(wbxml.TagFolderHierarchySyncKey)
+
+	var parentAID, parentBID, childID, inboxID string
+	for _, a := range first.Child(wbxml.TagFolderHierarchyChanges).ChildrenWith(wbxml.TagFolderHierarchyAdd) {
+		switch a.ChildText(wbxml.TagFolderHierarchyDisplayName) {
+		case "ParentA":
+			parentAID = a.ChildText(wbxml.TagFolderHierarchyServerId)
+		case "ParentB":
+			parentBID = a.ChildText(wbxml.TagFolderHierarchyServerId)
+		case "Child":
+			childID = a.ChildText(wbxml.TagFolderHierarchyServerId)
+		case "INBOX":
+			inboxID = a.ChildText(wbxml.TagFolderHierarchyServerId)
+		}
+	}
+	if parentAID == "" || parentBID == "" || childID == "" || inboxID == "" {
+		t.Fatalf("missing expected folders: parentA=%q parentB=%q child=%q inbox=%q", parentAID, parentBID, childID, inboxID)
+	}
+
+	// Sync Child before reparenting it under ParentB.
+	seedEmail(h, "ParentA/Child", "a@example.com", "b@example.com", "before", "body")
+	childKey, _ := h.drainBackfill(childID, h.prime(childID), 50)
+
+	// Move Child from ParentA to ParentB via FolderUpdate.
+	upd := h.post("FolderUpdate", wbxml.Node(wbxml.TagFolderHierarchyFolderUpdate,
+		wbxml.Text(wbxml.TagFolderHierarchySyncKey, key),
+		wbxml.Text(wbxml.TagFolderHierarchyServerId, childID),
+		wbxml.Text(wbxml.TagFolderHierarchyParentId, parentBID),
+		wbxml.Text(wbxml.TagFolderHierarchyDisplayName, "Child")))
+	if st := upd.ChildText(wbxml.TagFolderHierarchyStatus); st != "1" {
+		t.Fatalf("FolderUpdate(reparent Child) Status = %q, want 1", st)
+	}
+	key = upd.ChildText(wbxml.TagFolderHierarchySyncKey)
+
+	// Child keeps its ServerId and continues syncing under ParentB/Child.
+	seedEmail(h, "ParentB/Child", "c@example.com", "b@example.com", "after", "body")
+	rc := h.syncWindow(childID, childKey, 50)
+	if st := rc.ChildText(wbxml.TagAirSyncStatus); st != "1" {
+		t.Fatalf("child post-reparent Sync Status = %q, want 1", st)
+	}
+	if adds := cmdServerIDs(rc, wbxml.TagAirSyncAdd); len(adds) != 1 {
+		t.Errorf("child post-reparent Sync adds = %v, want 1", adds)
+	}
+
+	// Reject paths: junk/invalid requests must fail with spec status codes.
+	rejects := []struct {
+		name       string
+		syncKey    string
+		serverID   string
+		parentID   string
+		display    string
+		wantStatus string
+	}{
+		{"missing_display", key, parentAID, "0", "", "10"},
+		{"stale_key", "bogus-key", parentAID, "0", "X", "9"},
+		{"unknown_folder", key, "99999", "0", "X", "4"},
+		{"system_folder", key, inboxID, "0", "MyInbox", "2"},
+		{"unknown_parent", key, parentAID, "99999", "X", "5"},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			r := h.post("FolderUpdate", wbxml.Node(wbxml.TagFolderHierarchyFolderUpdate,
+				wbxml.Text(wbxml.TagFolderHierarchySyncKey, tc.syncKey),
+				wbxml.Text(wbxml.TagFolderHierarchyServerId, tc.serverID),
+				wbxml.Text(wbxml.TagFolderHierarchyParentId, tc.parentID),
+				wbxml.Text(wbxml.TagFolderHierarchyDisplayName, tc.display)))
+			if got := r.ChildText(wbxml.TagFolderHierarchyStatus); got != tc.wantStatus {
+				t.Errorf("FolderUpdate(%s) Status = %q, want %s", tc.name, got, tc.wantStatus)
+			}
+		})
+	}
+}
