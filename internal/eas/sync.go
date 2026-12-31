@@ -636,6 +636,7 @@ func (s *Server) planMailSync(ctx context.Context, req *Request, updated *store.
 			updated.HighestSentUID = 0
 			updated.BackfillCursorUID = 0
 			updated.BackfillDone = false
+			updated.PendingDeletes = nil
 			if !qr {
 				_ = s.store.ClearItems(req.Account.Ref, collID)
 			}
@@ -709,6 +710,22 @@ func (s *Server) planBackfill(cl *imapclient.Client, sel *goimap.SelectData, upd
 // inside a tied MODSEQ, since RFC 7162 §3.1.4.1 CHANGEDSINCE is strictly >).
 func (s *Server) planIncremental(cl *imapclient.Client, sel *goimap.SelectData, updated *store.Collection, collID string, window int, plan *mailPlan) error {
 	plan.mode = "incremental"
+	if len(updated.PendingDeletes) > 0 {
+		n := min(len(updated.PendingDeletes), window)
+		for _, uid := range updated.PendingDeletes[:n] {
+			plan.deletes = append(plan.deletes, serverID(collID, goimap.UID(uid)))
+		}
+		if n < len(updated.PendingDeletes) {
+			updated.PendingDeletes = append([]uint32(nil), updated.PendingDeletes[n:]...)
+			plan.more = true
+		} else {
+			updated.PendingDeletes = nil
+			if updated.ModSeqCursorUID > 0 || sel.HighestModSeq > updated.HighestModSeq {
+				plan.more = true
+			}
+		}
+		return nil
+	}
 	if sel.HighestModSeq == 0 || (sel.HighestModSeq == updated.HighestModSeq && updated.ModSeqCursorUID == 0) {
 		return nil // nothing changed since last sync
 	}
@@ -736,10 +753,12 @@ func (s *Server) planIncremental(cl *imapclient.Client, sel *goimap.SelectData, 
 	if e != nil {
 		return e
 	}
+	var vanishedUIDs []uint32
 	if vanished, ok := cmd.Vanished().Nums(); ok {
 		for _, u := range vanished {
-			if uint32(u) <= updated.HighestSentUID { // only what the device knows about
-				plan.deletes = append(plan.deletes, serverID(collID, u))
+			uid := uint32(u)
+			if uid >= updated.BackfillCursorUID && uid <= updated.HighestSentUID { // only what the device knows about
+				vanishedUIDs = append(vanishedUIDs, uid)
 			}
 		}
 	}
@@ -748,15 +767,30 @@ func (s *Server) planIncremental(cl *imapclient.Client, sel *goimap.SelectData, 
 	// across both distinct and tied MODSEQs is deterministic; classify add-vs-change
 	// against the ORIGINAL high-water UID.
 	sortMsgsByModSeqUID(msgs)
-	items := buildIncrementalItems(msgs, updated.HighestSentUID)
+	items := buildIncrementalItems(msgs, updated.BackfillCursorUID, updated.HighestSentUID)
+
+	// Honor WindowSize ([MS-ASCMD] 2.2.3.199) across Deletes, Adds, and Changes.
+	// When deletes alone meet or exceed WindowSize and there are also changed or
+	// added items, reserve 1 slot for the first item so HighestModSeq advances
+	// and avoids a VANISHED re-fetch loop while overflow deletes drain via
+	// PendingDeletes on subsequent pages.
+	deleteLimit := window
+	if len(items) > 0 && len(vanishedUIDs) >= window {
+		deleteLimit = window - 1
+	}
+	if len(vanishedUIDs) > deleteLimit {
+		for _, uid := range vanishedUIDs[:deleteLimit] {
+			plan.deletes = append(plan.deletes, serverID(collID, goimap.UID(uid)))
+		}
+		updated.PendingDeletes = append([]uint32(nil), vanishedUIDs[deleteLimit:]...)
+		plan.more = true
+	} else {
+		for _, uid := range vanishedUIDs {
+			plan.deletes = append(plan.deletes, serverID(collID, goimap.UID(uid)))
+		}
+	}
 
 	budget := window - len(plan.deletes)
-	if budget <= 0 && len(items) > 0 {
-		// Deletes filled the window, and all VANISHED UIDs for this range are
-		// already emitted above. Send at least one item so the cursor advances
-		// instead of dropping pending items or looping on VANISHED.
-		budget = 1
-	}
 	sent := items
 	if len(items) > budget {
 		sent = items[:budget]
@@ -764,7 +798,7 @@ func (s *Server) planIncremental(cl *imapclient.Client, sel *goimap.SelectData, 
 	}
 	applyIncrementalSent(sent, collID, updated, plan)
 
-	if plan.more && len(sent) > 0 {
+	if len(sent) < len(items) {
 		last := sent[len(sent)-1]
 		updated.HighestModSeq = last.modseq
 		if items[len(sent)].modseq == last.modseq {
@@ -809,7 +843,7 @@ func (s *Server) planIncrementalTie(cl *imapclient.Client, sel *goimap.SelectDat
 
 	var tied []*imapclient.FetchMessageBuffer
 	for _, m := range msgs {
-		if m.ModSeq == updated.HighestModSeq && uint32(m.UID) > updated.ModSeqCursorUID {
+		if m.ModSeq == updated.HighestModSeq && uint32(m.UID) > updated.ModSeqCursorUID && uint32(m.UID) >= updated.BackfillCursorUID {
 			tied = append(tied, m)
 		}
 	}
@@ -818,7 +852,7 @@ func (s *Server) planIncrementalTie(cl *imapclient.Client, sel *goimap.SelectDat
 		return nil
 	}
 
-	items := buildIncrementalItems(tied, updated.HighestSentUID)
+	items := buildIncrementalItems(tied, updated.BackfillCursorUID, updated.HighestSentUID)
 	sent := items
 	if len(items) > window {
 		sent = items[:window]
@@ -848,9 +882,12 @@ func sortMsgsByModSeqUID(msgs []*imapclient.FetchMessageBuffer) {
 	})
 }
 
-func buildIncrementalItems(msgs []*imapclient.FetchMessageBuffer, highUID uint32) []incrementalItem {
+func buildIncrementalItems(msgs []*imapclient.FetchMessageBuffer, minUID, highUID uint32) []incrementalItem {
 	items := make([]incrementalItem, 0, len(msgs))
 	for _, m := range msgs {
+		if uint32(m.UID) < minUID {
+			continue
+		}
 		items = append(items, incrementalItem{
 			uid:    m.UID,
 			read:   hasFlag(m.Flags, goimap.FlagSeen),

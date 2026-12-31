@@ -379,10 +379,17 @@ func TestSync_QResync_DeleteOverflowDoesNotDropItems(t *testing.T) {
 		if st := rc.ChildText(wbxml.TagAirSyncStatus); st != "1" {
 			t.Fatalf("Sync Status = %q, want 1", st)
 		}
-		for _, sid := range cmdServerIDs(rc, wbxml.TagAirSyncDelete) {
+		deletes := cmdServerIDs(rc, wbxml.TagAirSyncDelete)
+		adds := cmdServerIDs(rc, wbxml.TagAirSyncAdd)
+		changes := cmdServerIDs(rc, wbxml.TagAirSyncChange)
+		if total := len(deletes) + len(adds) + len(changes); total > 2 {
+			t.Errorf("page returned %d commands (deletes=%d adds=%d changes=%d), exceeds WindowSize 2",
+				total, len(deletes), len(adds), len(changes))
+		}
+		for _, sid := range deletes {
 			gotDeletes[sid] = true
 		}
-		for _, sid := range cmdServerIDs(rc, wbxml.TagAirSyncAdd) {
+		for _, sid := range adds {
 			gotAdds[sid] = true
 		}
 		key = rc.ChildText(wbxml.TagAirSyncSyncKey)
@@ -533,5 +540,98 @@ func TestSync_QResync_ConcurrentExpungeDuringTiedModSeq(t *testing.T) {
 		if !gotChanges[inbox+":"+strconv.Itoa(u)] {
 			t.Errorf("missing change for %s:%d (changes=%v)", inbox, u, gotChanges)
 		}
+	}
+}
+
+// TestSync_QResync_DeleteOnlyOverflowPaginatesWithoutPanic verifies that when
+// VANISHED deletes exceed WindowSize with zero adds or flag changes, Sync does
+// not panic on a negative slice bound, enforces WindowSize on every page, and
+// delivers every delete via MoreAvailable ([MS-ASCMD] 2.2.3.199, 2.2.3.116).
+func TestSync_QResync_DeleteOnlyOverflowPaginatesWithoutPanic(t *testing.T) {
+	h, inbox := qresyncHarness(t)
+	for i := range 6 {
+		seedEmail(h, "INBOX", "a@example.com", "b@example.com", "m"+strconv.Itoa(i), "body")
+	}
+	key, _ := h.drainBackfill(inbox, h.prime(inbox), 50)
+
+	for u := uint32(1); u <= 5; u++ {
+		h.imapExpunge(u)
+	}
+
+	gotDeletes := map[string]int{}
+	pages := 0
+	for range 20 {
+		pages++
+		rc := h.syncWindow(inbox, key, 2)
+		if st := rc.ChildText(wbxml.TagAirSyncStatus); st != "1" {
+			t.Fatalf("Sync page %d Status = %q, want 1", pages, st)
+		}
+		deletes := cmdServerIDs(rc, wbxml.TagAirSyncDelete)
+		adds := cmdServerIDs(rc, wbxml.TagAirSyncAdd)
+		changes := cmdServerIDs(rc, wbxml.TagAirSyncChange)
+		if total := len(deletes) + len(adds) + len(changes); total > 2 {
+			t.Errorf("page %d returned %d commands, exceeds WindowSize 2", pages, total)
+		}
+		for _, sid := range deletes {
+			gotDeletes[sid]++
+		}
+		key = rc.ChildText(wbxml.TagAirSyncSyncKey)
+		if rc.Child(wbxml.TagAirSyncMoreAvailable) == nil {
+			break
+		}
+	}
+	if pages < 3 {
+		t.Errorf("expected at least 3 pages for 5 deletes with WindowSize 2, got %d", pages)
+	}
+	for u := 1; u <= 5; u++ {
+		sid := inbox + ":" + strconv.Itoa(u)
+		if gotDeletes[sid] != 1 {
+			t.Errorf("delete %q delivered %d times, want 1 (all=%v)", sid, gotDeletes[sid], gotDeletes)
+		}
+	}
+
+	// Follow-up Sync after draining PendingDeletes must be idle and keep the key.
+	idle := h.syncWindow(inbox, key, 2)
+	if cmds := idle.Child(wbxml.TagAirSyncCommands); cmds != nil && len(cmds.Children) > 0 {
+		t.Errorf("post-drain idle Sync returned %d commands", len(cmds.Children))
+	}
+	if got := idle.ChildText(wbxml.TagAirSyncSyncKey); got != key {
+		t.Errorf("idle Sync advanced key %q → %q with no changes", key, got)
+	}
+}
+
+// TestSync_QResync_IncrementalIgnoresPreFilterUIDs verifies that expunges and
+// flag changes on messages older than BackfillCursorUID (outside FilterType) do
+// not emit Delete or Change commands for UIDs the device never received.
+func TestSync_QResync_IncrementalIgnoresPreFilterUIDs(t *testing.T) {
+	h, inbox := qresyncHarness(t)
+	old := time.Now().AddDate(0, 0, -90)
+	recent := time.Now().AddDate(0, 0, -2)
+	msg := func(subj string) string {
+		return "From: a@example.com\r\nTo: b@example.com\r\nSubject: " + subj +
+			"\r\nDate: Mon, 01 Jun 2026 12:00:00 +0000\r\n" +
+			"Content-Type: text/plain; charset=utf-8\r\n\r\nbody\r\n"
+	}
+	h.imapAppendAt(msg("old1"), old)    // uid 1
+	h.imapAppendAt(msg("old2"), old)    // uid 2
+	h.imapAppendAt(msg("new1"), recent) // uid 3
+	h.imapAppendAt(msg("new2"), recent) // uid 4
+
+	rc := h.syncFilter(inbox, h.prime(inbox), 50, 5) // 30 days → only uid 3, 4
+	key := rc.ChildText(wbxml.TagAirSyncSyncKey)
+
+	// Expunge uid 1 and mark uid 2 \Seen — both are below BackfillCursorUID (3).
+	h.imapExpunge(1)
+	h.imapStoreSeen("INBOX", 2)
+
+	delta := h.syncWindow(inbox, key, 50)
+	if st := delta.ChildText(wbxml.TagAirSyncStatus); st != "1" {
+		t.Fatalf("delta Sync Status = %q, want 1", st)
+	}
+	if deletes := cmdServerIDs(delta, wbxml.TagAirSyncDelete); len(deletes) != 0 {
+		t.Errorf("pre-filter expunge leaked Deletes: %v", deletes)
+	}
+	if changes := cmdServerIDs(delta, wbxml.TagAirSyncChange); len(changes) != 0 {
+		t.Errorf("pre-filter flag change leaked Changes: %v", changes)
 	}
 }

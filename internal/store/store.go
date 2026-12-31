@@ -100,6 +100,7 @@ type Collection struct {
 	BackfillDone      bool     `json:"backfill_done,omitempty"`
 	FilterDays        int      `json:"filter_days,omitempty"`
 	SupportedFields   []string `json:"supported_fields,omitempty"`
+	PendingDeletes    []uint32 `json:"pending_deletes,omitempty"`
 }
 
 // Item is the last-synced state of one item, used to detect Add/Change/Delete
